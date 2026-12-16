@@ -30,6 +30,7 @@ from ucp.testing import (
     FakePaymentPort,
     create_fake_shop,
 )
+from ucp.testing.stores import FakeIdempotencyStore
 from ucp.transports.mcp import MCPBinding
 
 LOCK = "com.example.lock"
@@ -406,7 +407,10 @@ async def test_attestation_crosses_the_rest_wire_and_skips_pending_payments() ->
     agent = FakeAgentIdentity.create()
     shop = create_fake_shop(extensions=[LockExtension(always=True)])
     fetcher = StaticProfileFetcher({agent.profile_url: agent.profile_document()})
-    app = rest.create_app(shop, pipeline=RequestPipeline(shop, profile_fetcher=fetcher))
+    app = rest.create_app(
+        shop,
+        pipeline=RequestPipeline(shop, profile_fetcher=fetcher, idempotency=FakeIdempotencyStore()),
+    )
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as http:
         client = UCPClient(agent_profile_url=agent.profile_url, http=http, signer=agent.key)
         created = await client.raw.call_tool("shop.example", "create_checkout", CREATE)

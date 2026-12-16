@@ -196,6 +196,25 @@ def _jsonrpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
 
+def _routing_header_mismatch(
+    headers: Mapping[str, str], method: str, params: Mapping[str, Any]
+) -> str | None:
+    """SEC-23: gateways route and rate-limit on `Mcp-Method`/`Mcp-Name` (SEP-2243), so a
+    request whose headers disagree with its JSON-RPC body must not reach the handler."""
+    version = headers.get("mcp-protocol-version")
+    if version is not None and version not in SUPPORTED_MCP_VERSIONS:
+        return "Unsupported MCP-Protocol-Version"
+    header_method = headers.get("mcp-method")
+    if header_method is not None and header_method != method:
+        return "Mcp-Method header does not match the request body"
+    header_name = headers.get("mcp-name")
+    if header_name is not None:
+        name = params.get("uri") if method.startswith("resources/") else params.get("name")
+        if header_name != name:
+            return "Mcp-Name header does not match the request body"
+    return None
+
+
 def _is_modern_mcp(headers: Mapping[str, str], params: Mapping[str, Any]) -> bool:
     if headers.get("mcp-protocol-version") == MODERN_MCP_VERSION:
         return True
@@ -370,8 +389,16 @@ class MCPBinding:
             )
             return
         params: dict[str, Any] = raw_params or {}
-        modern = _is_modern_mcp(headers, params)
         method: str = msg["method"]
+        if (mismatch := _routing_header_mismatch(headers, method, params)) is not None:
+            await send_json_response(
+                send,
+                _jsonrpc_error(req_id, -32600, mismatch),
+                status=400,
+                headers={"cache-control": "no-store"},
+            )
+            return
+        modern = _is_modern_mcp(headers, params)
         extra_headers: dict[str, str] = {}
 
         match method:

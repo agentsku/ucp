@@ -9,7 +9,7 @@ import pytest
 from ucp.client import CircuitBreaker, SafeHTTPSHostPolicy, SafeProfileFetcher
 from ucp.core import CircuitOpenError, FakeClock, RequestContext, UCPError
 from ucp.jose import LocalSigner
-from ucp.server import InMemoryIdempotencyStore, KeyRing
+from ucp.server import KeyRing
 from ucp.testing import (
     FakeCatalogPort,
     FakeCheckoutPort,
@@ -18,6 +18,7 @@ from ucp.testing import (
     assert_idempotency_store_contract,
     assert_signer_contract,
 )
+from ucp.testing.stores import FakeIdempotencyStore
 
 
 async def test_safe_profile_fetcher_ssrf_cache_and_circuit_breaker() -> None:
@@ -124,7 +125,8 @@ async def test_safe_profile_fetcher_ssrf_cache_and_circuit_breaker() -> None:
 
 async def test_ssrf_guarded_backend_and_outbox_ssrf_defense() -> None:
     from ucp.client.profile_fetcher import _SSRFGuardedBackend
-    from ucp.server import InMemoryOutboxStore, OutboxEvent, dispatch_outbox
+    from ucp.server import OutboxEvent, dispatch_outbox
+    from ucp.testing.stores import FakeOutboxStore
 
     connected: list[tuple[str, int]] = []
 
@@ -152,7 +154,7 @@ async def test_ssrf_guarded_backend_and_outbox_ssrf_defense() -> None:
         await backend.connect_tcp("rebind.example", 443)
 
     # Outbox blocks non-HTTPS / private destination URLs
-    outbox = InMemoryOutboxStore()
+    outbox = FakeOutboxStore()
     await outbox.enqueue(
         OutboxEvent(
             event_id="evt-ssrf",
@@ -243,7 +245,7 @@ async def test_adapter_contract_suites() -> None:
     )
     await assert_signer_contract(KeyRing(LocalSigner.generate(kid="contract-k1")))
     await assert_signer_contract(LocalSigner.generate("Ed25519", kid="contract-ed"))
-    await assert_idempotency_store_contract(InMemoryIdempotencyStore())
+    await assert_idempotency_store_contract(FakeIdempotencyStore())
 
 
 async def test_ucp_client_discovered_shop_and_profile_fetcher_edges() -> None:

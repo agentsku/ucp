@@ -1,9 +1,11 @@
-"""Server role: MerchantServer facade, hexagonal ports, 12-step pipeline, extension registry, and reference stores."""
+"""Server role: MerchantServer facade, hexagonal ports, middleware pipeline, and extension registry."""
 
 from ucp.jose import KeyRing, LocalSigner, Signer
+from ucp.protocol.operations import IDEMPOTENT_OPERATIONS
+from ucp.server.app import MerchantApp
 from ucp.server.extensions import Authorizer, CheckoutExtension
+from ucp.server.middleware import OPERATION_CAPABILITIES, Call, Handler, Middleware, compose
 from ucp.server.pipeline import (
-    IDEMPOTENT_OPERATIONS,
     PipelineConfig,
     PipelineRequest,
     PipelineResponse,
@@ -28,9 +30,6 @@ from ucp.server.ports import (
 )
 from ucp.server.shop import MerchantServer, Shop
 from ucp.server.stores import (
-    InMemoryAuditStore,
-    InMemoryIdempotencyStore,
-    InMemoryOutboxStore,
     MokaReplayCache,
     SlidingWindowRateLimiter,
     dispatch_outbox,
@@ -38,22 +37,24 @@ from ucp.server.stores import (
 
 __all__ = [
     "IDEMPOTENT_OPERATIONS",
+    "OPERATION_CAPABILITIES",
     "AuditEntry",
     "AuditStore",
     "Authorizer",
+    "Call",
     "CartPort",
     "CatalogPort",
     "CheckoutExtension",
     "CheckoutPort",
     "CheckoutRecord",
+    "Handler",
     "IdempotencyRecord",
     "IdempotencyStore",
-    "InMemoryAuditStore",
-    "InMemoryIdempotencyStore",
-    "InMemoryOutboxStore",
     "KeyRing",
     "LocalSigner",
+    "MerchantApp",
     "MerchantServer",
+    "Middleware",
     "MokaReplayCache",
     "OrderPort",
     "OutboxEvent",
@@ -68,6 +69,7 @@ __all__ = [
     "Shop",
     "Signer",
     "SlidingWindowRateLimiter",
+    "compose",
     "dispatch_outbox",
     "extract_agent_profile_url",
 ]

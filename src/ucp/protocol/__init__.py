@@ -40,6 +40,7 @@ from ucp.protocol.signatures import (
     ReplayCache,
     SignatureError,
     content_digest,
+    precheck_request,
     sign_request,
     verify_request,
 )
@@ -94,6 +95,7 @@ __all__ = [
     "parse_merchant_profile",
     "parse_messages",
     "parse_order",
+    "precheck_request",
     "sign_order_webhook",
     "sign_request",
     "transition",

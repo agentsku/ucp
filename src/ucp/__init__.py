@@ -10,11 +10,13 @@ lazy import ucp.client as client
 lazy import ucp.protocol as protocol
 lazy import ucp.server as server
 lazy import ucp.transports as transports
+lazy from ucp.server.app import MerchantApp
 
 __all__ = [
     "UNSET",
     "KeyRing",
     "LocalSigner",
+    "MerchantApp",
     "Money",
     "RequestContext",
     "Signer",

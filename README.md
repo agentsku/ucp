@@ -34,32 +34,46 @@ uv run python examples/demo_shop/main.py
 
 ## Quick Start
 
-### Server (`MerchantServer` → ASGI)
+### Server (`MerchantApp`, an ASGI app)
 
-Wire your domain ports into `MerchantServer` (alias `Shop`) and serve discovery, REST, and
-stateless MCP from one zero-dependency ASGI app:
+`MerchantApp` serves `/.well-known/ucp`, REST (`/ucp`) and stateless MCP (`/mcp`) from one
+zero-dependency ASGI callable (`uvicorn main:app`). Register handlers with decorators or pass
+hexagonal ports; only what is registered is advertised.
 
 ```python
-from ucp.server import MerchantServer, PipelineConfig
+from ucp import LocalSigner, MerchantApp, RequestContext
 
-server = MerchantServer(
-    catalog=catalog_port,
-    cart=cart_port,
-    checkout=checkout_port,
-    order=order_port,
+app = MerchantApp(
+    base_url="https://shop.example",
+    signer=LocalSigner.generate("ES256", kid="shop-2026-08"),  # publishes /.well-known/ucp keys[]
+    profile_fetcher=profile_fetcher,  # caller keys + capabilities (ucp.client.SafeProfileFetcher)
+    idempotency=idempotency_store,  # required for state-changing operations
+    audit=audit_store,  # optional
+    checkout=checkout_port,  # stateful ports: checkout, payment, outbox
     payment=payment_port,
-    signer=merchant_signer,  # publishes /.well-known/ucp keys[]
     extensions=[...],  # CheckoutExtensions, e.g. ap2.ucp.AP2Extension
-)
-app = server.asgi_app(
-    public_base_url="https://shop.example",
-    config=PipelineConfig.production(),
-    idempotency=idempotency_store,
-    audit=audit_store,
-    profile_fetcher=profile_fetcher,
     trusted_proxies=["10.0.0.0/8"],  # only these peers may set X-Forwarded-Host/-Proto
 )
+
+
+@app.search_catalog
+async def search(query: dict, ctx: RequestContext) -> dict:
+    return {"products": await db.search_products(query)}
+
+
+# ... @app.lookup_catalog, @app.get_product, the four cart handlers, and the order handlers.
 ```
+
+Every request passes one middleware chain: body limit → caller identity → rate limit →
+signature precheck (stale or under-covered signatures never trigger a profile fetch) → profile
+fetch → RFC 9421 verification → capability negotiation → **capability gate** (operations outside
+the negotiated capabilities get `403 capability_not_negotiated`) → validation → your
+`middleware=[...]` → idempotency → handler. Without an `IdempotencyStore`, state-changing
+operations fail closed with `503`. In-memory stores are test doubles in `ucp.testing` and
+`PipelineConfig.production()` rejects them.
+
+`MerchantServer` (`Shop`) + `RequestPipeline` + `rest.create_app` / `mcp.create_app` remain
+available for custom assembly.
 
 ### Client (`UCPClient` → `MerchantSession`)
 
@@ -118,11 +132,11 @@ Guarantees enforced by `ucp`:
 |---|---|---|
 | `ucp.core` | `Money`, `RequestContext`, `UCPMessage`, `UCPResponse`, `UCPError`, `Severity`, `redact`, `safe_path_segment`, `Clock`, `SystemClock`, `FakeClock`, `UNSET` | Minor-unit money (ISO 4217, codes upper-cased), typed errors with UCP severities and redacted wire messages, injection-safe path segments, request context, clocks, and envelopes |
 | `ucp.protocol` | `negotiate`, `negotiate_session`, `build_ucp_profile`, `transition`, `sign_request`, `verify_request`, `sign_order_webhook`, `verify_order_webhook`, `SafeHTTPSHostPolicy`, `AllowlistHostPolicy` | Discovery, capability negotiation, checkout state machine, RFC 9421 signatures, SSRF host policies |
-| `ucp.server` | `MerchantServer`/`Shop`, `CheckoutExtension`, `RequestPipeline`, `PipelineConfig`, `CatalogPort`, `CartPort`, `CheckoutPort`, `OrderPort`, `PaymentPort`, `IdempotencyStore`, `AuditStore`, `OutboxStore` | Hexagonal server facade, extension registry, ports, 12-step pipeline |
+| `ucp.server` | `MerchantApp`, `MerchantServer`/`Shop`, `CheckoutExtension`, `RequestPipeline`, `Middleware`, `compose`, `PipelineConfig`, `CatalogPort`, `CartPort`, `CheckoutPort`, `OrderPort`, `PaymentPort`, `IdempotencyStore`, `AuditStore`, `OutboxStore`, `MokaReplayCache` | ASGI merchant app, hexagonal server facade, extension registry, ports, middleware chain |
 | `ucp.client` | `UCPClient`, `MerchantSession`, `ClientExtension`, `CommerceClient`, `SafeProfileFetcher`, `make_guarded_client`, `CircuitBreaker` | Async client, SSRF-guarded profile fetcher, circuit breaker |
 | `ucp.transports` | `MCPTransport`, `RESTTransport`, `UCPTransport`, `mcp.create_app`, `rest.create_app` | Stateless MCP & REST client transports and zero-dependency ASGI server factories |
 | `ucp.jose` | `Signer`, `LocalSigner`, `KeyRing`, `jws_sign`, `jws_verify`, `parse_jwk_set` | JOSE facade (`ES256`/`ES384`/`ES512`, `Ed25519`, legacy `EdDSA`) with RFC 8785 JCS; one async `Signer` (`kid`, `alg`, `public_jwk()`, `sign()`) for local keys and KMS/HSM adapters |
-| `ucp.testing` | `create_fake_shop`, fake ports & agent, contract suites | Reusable in-memory test doubles and adapter contract tests |
+| `ucp.testing` | `create_fake_shop`, fake ports & agent, `FakeIdempotencyStore`, `FakeAuditStore`, `FakeOutboxStore`, contract suites | In-memory test doubles (never for production) and adapter contract tests |
 
 ---
 
@@ -133,7 +147,7 @@ flowchart TB
     Agent["Buyer Agent / Platform"] --> Client["client: UCPClient → MerchantSession"]
     Client --> Transports["transports: mcp, rest (client & ASGI apps)"]
     Agent --> Transports
-    Transports --> Pipeline["server: RequestPipeline (12 steps)"]
+    Transports --> Pipeline["server: MerchantApp → RequestPipeline (middleware chain)"]
     Pipeline --> Shop["server: MerchantServer (ownership, CAS, locks)"]
     Shop --> Ext["CheckoutExtensions (e.g. ap2)"]
     Shop --> Core["protocol & core & jose (ucp-sdk models)"]

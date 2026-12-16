@@ -101,8 +101,10 @@ class ConflictError(UCPError):
 class StoreUnavailableError(UCPError):
     """HTTP 503 fail-closed error when idempotency or state storage is unavailable."""
 
-    def __init__(self, message: str = "Required storage is unavailable") -> None:
-        super().__init__(message, code=503, reason="store_unavailable")
+    def __init__(
+        self, message: str = "Required storage is unavailable", *, reason: str = "store_unavailable"
+    ) -> None:
+        super().__init__(message, code=503, reason=reason)
 
 
 class PayloadTooLargeError(UCPError):

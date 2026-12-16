@@ -12,7 +12,8 @@ from ucp.client import SafeProfileFetcher
 from ucp.core import FakeClock, StoreUnavailableError
 from ucp.jose import JOSEError, b64url_decode, b64url_encode
 from ucp.protocol.signatures import agent_header
-from ucp.server import InMemoryIdempotencyStore, extract_agent_profile_url
+from ucp.server import extract_agent_profile_url
+from ucp.testing.stores import FakeIdempotencyStore
 
 
 @given(st.binary())
@@ -65,7 +66,7 @@ async def test_discovery_age_and_forced_refresh_discard_stale_keys():
 
 async def test_full_store_never_evicts_live_payment_results():
     clock = FakeClock()
-    store = InMemoryIdempotencyStore(clock=clock, max_entries=1)
+    store = FakeIdempotencyStore(clock=clock, max_entries=1)
     params: dict[str, Any] = dict(
         caller="agent", operation="complete_checkout", key="first", lease="owner"
     )

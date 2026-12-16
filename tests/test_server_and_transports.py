@@ -18,9 +18,6 @@ from ucp.core import (
 from ucp.jose import LocalSigner, published_jwks
 from ucp.protocol import verify_order_webhook
 from ucp.server import (
-    InMemoryAuditStore,
-    InMemoryIdempotencyStore,
-    InMemoryOutboxStore,
     KeyRing,
     PipelineConfig,
     PipelineRequest,
@@ -38,6 +35,7 @@ from ucp.testing import (
     StaticProfileFetcher,
     create_fake_shop,
 )
+from ucp.testing.stores import FakeAuditStore, FakeIdempotencyStore, FakeOutboxStore
 from ucp.transports import mcp, rest
 
 
@@ -45,7 +43,9 @@ async def test_end_to_end_mcp_and_rest_server_with_ucp_client() -> None:
     shop = create_fake_shop(with_payment=True)
     agent = FakeAgentIdentity.create()
     pipeline = RequestPipeline(
-        shop, profile_fetcher=StaticProfileFetcher({agent.profile_url: agent.profile_document()})
+        shop,
+        profile_fetcher=StaticProfileFetcher({agent.profile_url: agent.profile_document()}),
+        idempotency=FakeIdempotencyStore(),
     )
     mcp_app = mcp.create_app(shop, pipeline=pipeline, public_base_url="https://shop.example")
     rest_app = rest.create_app(shop, pipeline=pipeline, public_base_url="https://shop.example")
@@ -95,8 +95,8 @@ async def test_pipeline_limits_auth_idempotency_audit_and_kill_switch() -> None:
     agent = FakeAgentIdentity.create()
     fetcher = StaticProfileFetcher({agent.profile_url: agent.profile_document()})
     clk = FakeClock(datetime.now(UTC).timestamp())
-    idem = InMemoryIdempotencyStore(clock=clk)
-    audit = InMemoryAuditStore()
+    idem = FakeIdempotencyStore(clock=clk)
+    audit = FakeAuditStore()
     limiter = SlidingWindowRateLimiter(max_requests=20, window_seconds=60.0, clock=clk)
     shop = create_fake_shop()
     pipe = RequestPipeline(
@@ -238,7 +238,7 @@ async def test_pipeline_limits_auth_idempotency_audit_and_kill_switch() -> None:
     idem_req_pipe = RequestPipeline(
         shop,
         config=PipelineConfig(require_signature=False, require_idempotency_key=True),
-        idempotency=InMemoryIdempotencyStore(clock=clk),
+        idempotency=FakeIdempotencyStore(clock=clk),
     )
     with pytest.raises(UCPError, match="Idempotency-Key"):
         await idem_req_pipe.handle(
@@ -253,7 +253,7 @@ async def test_pipeline_limits_auth_idempotency_audit_and_kill_switch() -> None:
         )
 
     # In-progress idempotency conflict -> 409
-    shared_idem = InMemoryIdempotencyStore(clock=clk)
+    shared_idem = FakeIdempotencyStore(clock=clk)
     from ucp.core import sha256_bytes
 
     await shared_idem.reserve(
@@ -374,7 +374,7 @@ async def test_shop_ownership_price_drift_handoff_and_reconciliation() -> None:
 async def test_outbox_webhook_signing_and_dispatch() -> None:
     shop_key = LocalSigner.generate(kid="wh-shop-1")
     keystore = KeyRing(shop_key)
-    outbox = InMemoryOutboxStore()
+    outbox = FakeOutboxStore()
     shop = Shop(
         catalog=FakeCatalogPort(),
         checkout=FakeCheckoutPort(),
@@ -496,7 +496,9 @@ async def test_shop_edge_cases_and_transport_errors() -> None:
     # MCP & REST error responses over ASGI
     agent = FakeAgentIdentity.create()
     pipeline = RequestPipeline(
-        shop, profile_fetcher=StaticProfileFetcher({agent.profile_url: agent.profile_document()})
+        shop,
+        profile_fetcher=StaticProfileFetcher({agent.profile_url: agent.profile_document()}),
+        idempotency=FakeIdempotencyStore(),
     )
     mcp_app = mcp.create_app(shop, pipeline=pipeline, public_base_url="https://shop.example")
     rest_app = rest.create_app(shop, pipeline=pipeline, public_base_url="https://shop.example")

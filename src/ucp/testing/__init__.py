@@ -16,14 +16,18 @@ from ucp.testing.fake_shop import (
     FakePaymentPort,
     create_fake_shop,
 )
+from ucp.testing.stores import FakeAuditStore, FakeIdempotencyStore, FakeOutboxStore
 
 __all__ = [
     "DEFAULT_DEMO_PRODUCTS",
     "FakeAgentIdentity",
+    "FakeAuditStore",
     "FakeCartPort",
     "FakeCatalogPort",
     "FakeCheckoutPort",
+    "FakeIdempotencyStore",
     "FakeOrderPort",
+    "FakeOutboxStore",
     "FakePaymentPort",
     "StaticProfileFetcher",
     "assert_catalog_port_contract",

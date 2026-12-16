@@ -332,6 +332,64 @@ def _resolve_verification_key(
     return jwk, alg
 
 
+def _precheck(
+    target: _Target,
+    all_headers: dict[str, str],
+    *,
+    body: bytes | None,
+    required_components: Iterable[str],
+    status: int | None,
+    now: float | None,
+    max_age: float | None,
+    require_nonce: bool,
+) -> tuple[_SignatureParams, Any]:
+    sig, signature = _extract_signature_envelope(all_headers)
+    _check_freshness_and_coverage(
+        sig,
+        target=target,
+        all_headers=all_headers,
+        body=body,
+        required_components=required_components,
+        status=status,
+        now=now,
+        max_age=max_age,
+    )
+    nonce = sig.params.get("nonce")
+    if require_nonce and (not isinstance(nonce, str) or not 16 <= len(nonce) <= MAX_NONCE_LENGTH):
+        raise SignatureError("Signature nonce required", reason="signature_invalid")
+    return sig, signature
+
+
+def precheck_request(
+    *,
+    url: object,
+    headers: HeadersLike,
+    body: bytes | None,
+    required_components: Iterable[str] = ("@method", "@authority", "@path"),
+    now: float | None = None,
+    max_age: float | None = 300,
+    require_nonce: bool = False,
+) -> str | None:
+    """Cheap, key-free RFC 9421 checks to run before fetching the signer's keys (SEC-11).
+
+    Parses `Signature-Input`, then enforces `created` freshness, required component coverage
+    and (optionally) a nonce, so a stale or under-covered request never triggers an outbound
+    profile fetch. Returns the declared `keyid` (unauthenticated until `verify_request`).
+    """
+    sig, _ = _precheck(
+        _target(url),
+        header_map(headers),
+        body=body,
+        required_components=required_components,
+        status=None,
+        now=now,
+        max_age=max_age,
+        require_nonce=require_nonce,
+    )
+    kid = sig.params.get("keyid")
+    return kid if isinstance(kid, str) else None
+
+
 def verify_request(
     *,
     method: str,
@@ -353,22 +411,17 @@ def verify_request(
     """
     target = _target(url)
     all_headers = header_map(headers)
-    sig, signature = _extract_signature_envelope(all_headers)
-    _check_freshness_and_coverage(
-        sig,
-        target=target,
-        all_headers=all_headers,
+    sig, signature = _precheck(
+        target,
+        all_headers,
         body=body,
         required_components=required_components,
         status=status,
         now=now,
         max_age=max_age,
+        require_nonce=replay_cache is not None,
     )
     nonce = sig.params.get("nonce")
-    if replay_cache is not None and (
-        not isinstance(nonce, str) or not 16 <= len(nonce) <= MAX_NONCE_LENGTH
-    ):
-        raise SignatureError("Signature nonce required", reason="signature_invalid")
     if "content-digest" in sig.components:
         _verify_content_digest(all_headers, body)
     jwk, alg = _resolve_verification_key(keys, sig.params)

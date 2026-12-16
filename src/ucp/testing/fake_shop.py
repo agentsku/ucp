@@ -14,7 +14,7 @@ from ucp.jose import LocalSigner, Signer
 from ucp.server.extensions import CheckoutExtension
 from ucp.server.ports import CheckoutRecord, PaymentPort
 from ucp.server.shop import Shop
-from ucp.server.stores import InMemoryOutboxStore
+from ucp.testing.stores import FakeOutboxStore
 
 DEFAULT_DEMO_PRODUCTS: tuple[dict[str, Any], ...] = (
     {
@@ -347,7 +347,7 @@ def create_fake_shop(
         order=FakeOrderPort(),
         payment=payment if with_payment else None,
         keys=keys if keys is not None else LocalSigner.generate(kid="shop-key-1"),
-        outbox=InMemoryOutboxStore(),
+        outbox=FakeOutboxStore(),
         extensions=extensions,
         handoff_base_url=handoff_base_url,
     )

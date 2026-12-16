@@ -18,8 +18,6 @@ from ucp.jose import LocalSigner
 from ucp.protocol.policy import SafeHTTPSHostPolicy, is_forbidden_ip
 from ucp.protocol.signatures import sign_request, verify_request
 from ucp.server import (
-    InMemoryIdempotencyStore,
-    InMemoryOutboxStore,
     KeyRing,
     OutboxEvent,
     PipelineConfig,
@@ -37,6 +35,7 @@ from ucp.testing import (
     StaticProfileFetcher,
     create_fake_shop,
 )
+from ucp.testing.stores import FakeIdempotencyStore, FakeOutboxStore
 from ucp.transports import MCPTransport, RESTTransport, rest
 from ucp.transports._asgi import decode_asgi_headers, parse_json_body
 from ucp.transports._http_common import _retry_after
@@ -98,7 +97,7 @@ async def test_order_recovery_and_scoped_cart():
 
 async def test_leases_and_audit_failure():
     clock = FakeClock()
-    store = InMemoryIdempotencyStore(clock=clock)
+    store = FakeIdempotencyStore(clock=clock)
     kwargs: dict[str, Any] = dict(caller="a", operation="create_checkout", key="k")
 
     async def reserve(lease):
@@ -119,7 +118,10 @@ async def test_leases_and_audit_failure():
             raise RuntimeError("audit unavailable")
 
     pipe = RequestPipeline(
-        create_fake_shop(), config=PipelineConfig.insecure_dev(), audit=BrokenAudit()
+        create_fake_shop(),
+        config=PipelineConfig.insecure_dev(),
+        audit=BrokenAudit(),
+        idempotency=FakeIdempotencyStore(),
     )
     request = PipelineRequest(
         "create_checkout",
@@ -292,7 +294,7 @@ async def test_real_guard_and_bounded_streams():
                 agent_profile_url=CTX.caller_profile_url,
             )
         await client.aclose()
-    outbox = InMemoryOutboxStore()
+    outbox = FakeOutboxStore()
     await outbox.enqueue(OutboxEvent("bad", "https://127.0.0.1", {}, 1))
     assert (
         await dispatch_outbox(outbox, signer=KeyRing(LocalSigner.generate(kid="x")), max_attempts=1)
@@ -370,11 +372,11 @@ async def test_breaker_timeout_and_cancellation():
 async def test_pipeline_storage_and_internal_errors_are_redacted():
     from ucp.core.errors import IllegalTransitionError
 
-    class BrokenStore(InMemoryIdempotencyStore):
+    class BrokenStore(FakeIdempotencyStore):
         async def reserve(self, **kw):
             raise RuntimeError("secret")
 
-    class BrokenCompletion(InMemoryIdempotencyStore):
+    class BrokenCompletion(FakeIdempotencyStore):
         async def complete(self, **kw):
             raise RuntimeError("secret")
 
@@ -407,7 +409,7 @@ async def test_pipeline_storage_and_internal_errors_are_redacted():
 
 
 async def test_bad_webhook_cannot_block_later_orders():
-    box = InMemoryOutboxStore()
+    box = FakeOutboxStore()
     for name in ["bad", "good"]:
         await box.enqueue(OutboxEvent(name, BASE + "/" + name, {}, 1))
     async with httpx2.AsyncClient(
@@ -529,7 +531,11 @@ async def test_retry_identical_payload_after_transient_port_error():
             return await super().price(data, ctx, previous)
 
     port = TransientPrice()
-    pipe = RequestPipeline(Shop(checkout=port), config=PipelineConfig.insecure_dev())
+    pipe = RequestPipeline(
+        Shop(checkout=port),
+        config=PipelineConfig.insecure_dev(),
+        idempotency=FakeIdempotencyStore(),
+    )
     request = PipelineRequest(
         "create_checkout",
         "POST",
@@ -557,7 +563,9 @@ async def test_official_mcp_client_signed_replay(mode):
     shop = create_fake_shop()
     agent = FakeAgentIdentity.create()
     pipe = RequestPipeline(
-        shop, profile_fetcher=StaticProfileFetcher({agent.profile_url: agent.profile_document()})
+        shop,
+        profile_fetcher=StaticProfileFetcher({agent.profile_url: agent.profile_document()}),
+        idempotency=FakeIdempotencyStore(),
     )
     app = rest.create_app(shop, pipeline=pipe, mcp_path="/tools")
     responses = []

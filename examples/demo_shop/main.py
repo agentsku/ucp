@@ -1,4 +1,5 @@
-"""Single-command demo: Shop (MCP ASGI app) + UCPClient discovery, search, and checkout."""
+"""Single-command demo: a MerchantApp (REST + MCP) and a UCPClient doing discovery, search,
+and checkout. The `Fake*` ports and stores are in-memory test doubles; swap in your own."""
 
 from __future__ import annotations
 
@@ -6,19 +7,32 @@ import asyncio
 
 import httpx2
 
+from ucp import LocalSigner, MerchantApp
 from ucp.client import UCPClient
-from ucp.server import RequestPipeline
-from ucp.testing import FakeAgentIdentity, StaticProfileFetcher, create_fake_shop
-from ucp.transports import mcp
+from ucp.testing import (
+    FakeAgentIdentity,
+    FakeCatalogPort,
+    FakeCheckoutPort,
+    FakeIdempotencyStore,
+    FakeOrderPort,
+    FakePaymentPort,
+    StaticProfileFetcher,
+)
 
 
 async def main() -> None:
-    shop = create_fake_shop(with_payment=True)
     agent = FakeAgentIdentity.create()
-    pipe = RequestPipeline(
-        shop, profile_fetcher=StaticProfileFetcher({agent.profile_url: agent.profile_document()})
+    catalog = FakeCatalogPort()
+    app = MerchantApp(
+        base_url="https://shop.example",
+        signer=LocalSigner.generate(kid="shop-key-1"),
+        profile_fetcher=StaticProfileFetcher({agent.profile_url: agent.profile_document()}),
+        idempotency=FakeIdempotencyStore(),
+        catalog=catalog,
+        checkout=FakeCheckoutPort(catalog),
+        order=FakeOrderPort(),
+        payment=FakePaymentPort(),
     )
-    app = mcp.create_app(shop, pipeline=pipe, public_base_url="https://shop.example")
 
     async with (
         httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as http,

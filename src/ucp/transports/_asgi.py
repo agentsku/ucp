@@ -66,6 +66,9 @@ _SINGLE_HEADERS = frozenset(
         "signature",
         "signature-input",
         "content-digest",
+        "mcp-protocol-version",
+        "mcp-method",
+        "mcp-name",
     }
 )
 
