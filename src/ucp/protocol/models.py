@@ -1,0 +1,137 @@
+"""Normalized UCP domain models (Catalog, Cart, Checkout, Order, Payment Handlers)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from pydantic import BaseModel, Field
+
+from ucp.core.money import Money
+
+
+class Variant(BaseModel, frozen=True):
+    """A purchasable SKU/variant within a UCP catalog item."""
+
+    sku_id: str
+    title: str = ""
+    handle: str = ""
+    options: dict[str, str] = Field(default_factory=dict)
+    price: Money
+    compare_at: Money | None = None
+    in_stock: bool = True
+    requires_shipping: bool = True
+    requires_selling_plan: bool = False
+    input_ids: tuple[str, ...] = ()
+    image_url: str | None = None
+
+
+class CatalogItem(BaseModel, frozen=True):
+    """A normalized product returned by UCP catalog search or lookup."""
+
+    merchant_host: str
+    item_id: str
+    handle: str = ""
+    title: str
+    brand: str = ""
+    description: str = ""
+    gift_card: bool = False
+    url: str | None = None
+    image_url: str | None = None
+    variants: tuple[Variant, ...] = ()
+
+
+class CheckoutLineItem(BaseModel, frozen=True):
+    """A line item inside a UCP cart, checkout session, or order.
+
+    `id` is the line item id; `sku_id` is the purchased item's id (`item.id` on the wire).
+    """
+
+    id: str = ""
+    sku_id: str
+    quantity: int = Field(ge=1)
+    title: str = ""
+    unit_price: Money | None = None
+
+
+class Cart(BaseModel, frozen=True):
+    """A UCP pre-checkout shopping cart."""
+
+    id: str
+    merchant_host: str
+    status: str = "active"
+    currency: str = "USD"
+    line_items: tuple[CheckoutLineItem, ...] = ()
+    subtotal: Money | None = None
+    total: Money | None = None
+    expires_at: str | None = None
+    continue_url: str | None = None
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
+class PaymentHandler(BaseModel, frozen=True):
+    """A merchant-advertised UCP payment handler (separated from buyer instruments)."""
+
+    id: str
+    name: str
+    version: str
+    spec: str | None = None
+    config: dict[str, Any] = Field(default_factory=dict)
+
+
+class Checkout(BaseModel, frozen=True):
+    """A UCP checkout session snapshot."""
+
+    id: str
+    merchant_host: str
+    status: str = "incomplete"
+    currency: str = "USD"
+    line_items: tuple[CheckoutLineItem, ...] = ()
+    subtotal: Money | None = None
+    discount: Money | None = None
+    shipping: Money | None = None
+    tax: Money | None = None
+    fee: Money | None = None
+    total: Money | None = None
+    continue_url: str | None = None
+    expires_at: str | None = None
+    buyer: dict[str, Any] | None = None
+    fulfillment: dict[str, Any] | None = None
+    version: int | None = None
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
+class OrderFulfillmentEvent(BaseModel, frozen=True):
+    """A shipping or fulfillment milestone attached to a UCP Order."""
+
+    event_id: str = ""
+    status: str
+    carrier: str = ""
+    tracking_number: str = ""
+    tracking_url: str | None = None
+    description: str = ""
+    occurred_at: str | None = None
+
+
+class Order(BaseModel, frozen=True):
+    """A post-checkout UCP Order snapshot."""
+
+    id: str
+    merchant_host: str
+    checkout_id: str | None = None
+    permalink_url: str | None = None
+    status: str | None = None
+    currency: str = "USD"
+    line_items: tuple[CheckoutLineItem, ...] = ()
+    total: Money | None = None
+    fulfillment_events: tuple[OrderFulfillmentEvent, ...] = ()
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
+class OrderWebhookEvent(BaseModel, frozen=True):
+    """Verified merchant order lifecycle webhook payload."""
+
+    event_id: str
+    event_type: str
+    merchant_host: str
+    order: Order
+    issued_at: str | None = None

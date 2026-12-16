@@ -1,0 +1,319 @@
+"""UCP 2026-08-25 wire mapping over `ucp_sdk.models`."""
+
+from __future__ import annotations
+
+from html.parser import HTMLParser
+from typing import Annotated, Any
+
+from pydantic import Field, TypeAdapter, ValidationError
+from ucp_sdk import models as ucp_models
+
+from ucp.core.money import Money, normalize_currency
+from ucp.core.types import UCPMessage
+from ucp.jose import json_compact
+from ucp.protocol.models import (
+    Cart,
+    CatalogItem,
+    Checkout,
+    CheckoutLineItem,
+    Order,
+    OrderFulfillmentEvent,
+    Variant,
+)
+
+DEFAULT_UCP_VERSION = "2026-08-25"
+SHOPPING_SERVICE = "dev.ucp.shopping"
+
+_MESSAGE = TypeAdapter(ucp_models.Message)
+_PRODUCT = TypeAdapter(
+    Annotated[
+        ucp_models.FulfillmentDetailProduct
+        | ucp_models.DetailProduct
+        | ucp_models.FulfillmentProduct
+        | ucp_models.Product,
+        Field(union_mode="left_to_right"),
+    ]
+)
+_SIGNED_TOTAL_TYPES = frozenset({"discount", "items_discount"})
+_IGNORED_HTML_TAGS = frozenset({"script", "style"})
+
+
+class _TextExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+        self._skip_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() in _IGNORED_HTML_TAGS:
+            self._skip_depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in _IGNORED_HTML_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0:
+            self.parts.append(data)
+
+
+def _plain_text(raw: Any) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, ucp_models.Description):
+        raw = raw.plain or raw.html or raw.markdown or ""
+    text = str(raw)
+    if "<" in text:
+        parser = _TextExtractor()
+        parser.feed(text)
+        parser.close()
+        text = " ".join(parser.parts)
+    return " ".join(text.split())
+
+
+def _first_image(media: Any) -> str | None:
+    if isinstance(media, list):
+        for item in media:
+            url = getattr(item, "url", None)
+            if (
+                getattr(item, "type", None) in (None, "image")
+                and url
+                and str(url).startswith("https://")
+            ):
+                return str(url)
+    return None
+
+
+def parse_wire_money(raw: Any, default_currency: str = "USD") -> Money | None:
+    """Parse `ucp_sdk` Price / minor-unit int / explicit money dict into `Money`."""
+    if isinstance(raw, Money):
+        return raw
+    if isinstance(raw, ucp_models.Price):
+        return Money(amount_minor=raw.amount, currency=normalize_currency(raw.currency))
+    if isinstance(raw, dict):
+        default_currency = str(raw.get("currency") or default_currency)
+        if "amount_minor" in raw:
+            return Money(
+                amount_minor=raw["amount_minor"], currency=normalize_currency(default_currency)
+            )
+        raw = raw.get("amount")
+    if raw is None or isinstance(raw, bool):
+        return None
+    currency = normalize_currency(default_currency)
+    if isinstance(raw, int):
+        return Money(amount_minor=raw, currency=currency) if raw >= 0 else None
+    return None
+
+
+def normalize_totals(
+    raw: dict[str, Any], currency: str, ucp_totals: Any = None
+) -> dict[str, Money]:
+    """Normalize UCP 2026-08-25 totals list into a `type -> Money` map."""
+    if ucp_totals is not None:
+        pairs: list[tuple[str, Any]] = [(t.type, t.amount) for t in ucp_totals]
+    elif isinstance(raw_t := raw.get("totals"), list):
+        pairs = [
+            (str(t["type"]), t.get("amount"))
+            for t in raw_t
+            if isinstance(t, dict) and isinstance(t.get("type"), str)
+        ]
+    else:
+        pairs = []
+
+    out: dict[str, Money] = {}
+    for kind, amount in pairs:
+        if kind in out:
+            raise ValueError("Duplicate checkout total type")
+        if kind in _SIGNED_TOTAL_TYPES and isinstance(amount, int) and amount < 0:
+            amount = -amount
+        if (money := parse_wire_money(amount, currency)) is not None:
+            out[kind] = money
+    return out
+
+
+def _map_options(options: Any, title: str) -> dict[str, str]:
+    result: dict[str, str] = {}
+    if isinstance(options, list):
+        for entry in options:
+            name = str(getattr(entry, "name", "") or "").strip().lower()
+            val = str(getattr(entry, "label", None) or getattr(entry, "value", "") or "").strip()
+            if name and val:
+                result[name] = val
+    if not result and title:
+        parts = [p.strip() for p in title.split(" / ") if p.strip()]
+        if len(parts) == 2:
+            result["color"], result["size"] = parts
+        elif len(parts) == 1 and parts[0].lower() != "default title":
+            result["size"] = parts[0]
+    return result
+
+
+def _map_line_items(ucp_items: Any, currency: str) -> tuple[CheckoutLineItem, ...]:
+    out: list[CheckoutLineItem] = []
+    for li in ucp_items:
+        qty = (
+            li.quantity.total
+            if isinstance(li.quantity, ucp_models.OrderLineItemQuantity)
+            else li.quantity
+        )
+        if qty >= 1:
+            out.append(
+                CheckoutLineItem(
+                    id=li.id,
+                    sku_id=li.item.id,
+                    quantity=qty,
+                    title=_plain_text(li.item.title),
+                    unit_price=parse_wire_money(li.item.price, currency),
+                )
+            )
+    return tuple(out)
+
+
+def parse_messages(raw: Any) -> tuple[UCPMessage, ...]:
+    """Parse UCP 2026-08-25 business-outcome messages using `ucp_sdk.models`."""
+    if not isinstance(raw, list):
+        return ()
+    out: list[UCPMessage] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        try:
+            m = _MESSAGE.validate_python(item)
+        except ValidationError:
+            continue
+        out.append(
+            UCPMessage(
+                severity=m.type,
+                code=str(m.code or ""),
+                message=m.content.strip(),
+                path=m.path,
+                recoverability=m.severity if isinstance(m, ucp_models.MessageError) else None,
+            )
+        )
+    return tuple(out)
+
+
+def _map_ucp_variant(v: Any, *, default_currency: str, parent_handle: str) -> Variant | None:
+    price = parse_wire_money(v.price, default_currency)
+    if not v.id or price is None:
+        return None
+    title = _plain_text(v.title)
+    avail = v.availability
+    in_stock = avail.available is True if avail is not None else True
+    inputs = tuple(ref.id for ref in getattr(v, "inputs", ()) or ())
+    return Variant(
+        sku_id=v.id,
+        title=title,
+        handle=(v.handle or parent_handle).strip(),
+        options=_map_options(v.options, title),
+        price=price,
+        compare_at=parse_wire_money(v.list_price, price.currency),
+        in_stock=in_stock,
+        input_ids=inputs,
+        image_url=_first_image(v.media),
+    )
+
+
+def parse_catalog_item(raw: dict[str, Any], *, merchant_host: str) -> CatalogItem | None:
+    """Map a UCP 2026-08-25 catalog product object to a normalized `CatalogItem`."""
+    # Strict JSON accepts wire dates and URLs while rejecting coercion of minor units.
+    try:
+        p = _PRODUCT.validate_json(json_compact(raw), strict=True)
+    except ValidationError:
+        return None
+    currency = normalize_currency(str(raw.get("currency") or "USD"))
+    handle = (p.handle or "").strip()
+    variants = tuple(
+        v
+        for raw_v in p.variants
+        if (v := _map_ucp_variant(raw_v, default_currency=currency, parent_handle=handle))
+        is not None
+    )
+    return CatalogItem(
+        merchant_host=merchant_host,
+        item_id=p.id,
+        handle=handle,
+        title=_plain_text(p.title),
+        description=_plain_text(p.description),
+        url=str(p.url) if p.url else None,
+        image_url=_first_image(p.media),
+        variants=variants,
+    )
+
+
+def parse_cart(raw: dict[str, Any], *, merchant_host: str) -> Cart:
+    """Map a UCP 2026-08-25 cart object to a normalized `Cart`, preserving `raw`."""
+    ucp_cart = ucp_models.Cart.model_validate_json(json_compact(raw), strict=True)
+    currency = normalize_currency(ucp_cart.currency)
+    totals = normalize_totals(raw, currency, ucp_cart.totals)
+    return Cart(
+        id=ucp_cart.id,
+        merchant_host=merchant_host,
+        status=str(raw.get("status") or "active"),
+        currency=currency,
+        line_items=_map_line_items(ucp_cart.line_items, currency),
+        subtotal=totals.get("subtotal"),
+        total=totals.get("total"),
+        expires_at=ucp_cart.expires_at.isoformat() if ucp_cart.expires_at else None,
+        continue_url=str(ucp_cart.continue_url) if ucp_cart.continue_url else None,
+        raw=raw,
+    )
+
+
+def parse_checkout(raw: dict[str, Any], *, merchant_host: str) -> Checkout:
+    """Map a UCP 2026-08-25 checkout session to a normalized `Checkout`, preserving `raw`."""
+    ucp_chk = ucp_models.Checkout.model_validate_json(json_compact(raw), strict=True)
+    currency = normalize_currency(ucp_chk.currency)
+    totals = normalize_totals(raw, currency, ucp_chk.totals)
+    buyer_raw = raw.get("buyer")
+    fulfillment_raw = raw.get("fulfillment")
+    return Checkout(
+        id=ucp_chk.id,
+        merchant_host=merchant_host,
+        status=ucp_chk.status,
+        currency=currency,
+        line_items=_map_line_items(ucp_chk.line_items, currency),
+        subtotal=totals.get("subtotal"),
+        discount=totals.get("discount") or totals.get("items_discount"),
+        shipping=totals.get("fulfillment") or totals.get("shipping"),
+        tax=totals.get("tax"),
+        fee=totals.get("fee"),
+        total=totals.get("total"),
+        continue_url=str(ucp_chk.continue_url) if ucp_chk.continue_url else None,
+        expires_at=ucp_chk.expires_at.isoformat() if ucp_chk.expires_at else None,
+        buyer=buyer_raw if isinstance(buyer_raw, dict) else None,
+        fulfillment=fulfillment_raw if isinstance(fulfillment_raw, dict) else None,
+        version=raw.get("version"),
+        raw=raw,
+    )
+
+
+def parse_order(raw: dict[str, Any], *, merchant_host: str) -> Order:
+    """Map a UCP 2026-08-25 order object to a normalized `Order`, preserving `raw`."""
+    ucp_order = ucp_models.Order.model_validate_json(json_compact(raw), strict=True)
+    currency = normalize_currency(ucp_order.currency)
+    totals = normalize_totals(raw, currency, ucp_order.totals)
+    events = tuple(
+        OrderFulfillmentEvent(
+            event_id=ev.id,
+            status=ev.type,
+            carrier=ev.carrier or "",
+            tracking_number=ev.tracking_number or "",
+            tracking_url=str(ev.tracking_url) if ev.tracking_url else None,
+            description=ev.description or "",
+            occurred_at=ev.occurred_at.isoformat(),
+        )
+        for ev in (ucp_order.fulfillment.events or ())
+    )
+    return Order(
+        id=ucp_order.id,
+        merchant_host=merchant_host,
+        checkout_id=ucp_order.checkout_id,
+        permalink_url=str(ucp_order.permalink_url),
+        status=raw.get("status") or None,
+        currency=currency,
+        line_items=_map_line_items(ucp_order.line_items, currency),
+        total=totals.get("total"),
+        fulfillment_events=events,
+        raw=raw,
+    )

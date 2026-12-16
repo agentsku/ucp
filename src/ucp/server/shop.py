@@ -1,0 +1,525 @@
+"""MerchantServer facade orchestrating ports, ownership checks, state guards, extensions, and payments."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any
+
+from ucp_sdk.models import Order as WireOrder
+
+from ucp.core.clock import Clock, SystemClock
+from ucp.core.context import RequestContext
+from ucp.core.errors import ConflictError, UCPError
+from ucp.core.ids import new_id
+from ucp.jose import Signer, published_jwks
+from ucp.protocol.checkout import (
+    checkout_expired,
+    guard_checkout_mutable,
+    handoff_checkout,
+    payment_total,
+    transition,
+    verify_totals_unchanged,
+)
+from ucp.protocol.discovery import build_ucp_profile
+from ucp.protocol.operations import validate_patch
+from ucp.protocol.versions import DEFAULT_UCP_VERSION, SHOPPING_SERVICE
+from ucp.server.extensions import Authorizer, CheckoutExtension
+from ucp.server.ports import (
+    AuditStore,
+    CartPort,
+    CatalogPort,
+    CheckoutPort,
+    CheckoutRecord,
+    IdempotencyStore,
+    OrderPort,
+    OutboxEvent,
+    OutboxStore,
+    PaymentPort,
+    ProfileFetcher,
+    RateLimiter,
+)
+
+if TYPE_CHECKING:
+    from ucp.server.pipeline import PipelineConfig, RequestPipeline
+    from ucp.transports._asgi import ASGIApp
+
+
+def _require_port[P](port: P | None, capability: str) -> P:
+    if port is None:
+        raise UCPError(f"{capability} capability is not enabled", code=404, reason="unsupported")
+    return port
+
+
+class MerchantServer:
+    """Hexagonal merchant server wiring capability ports, profile publication, and invariants."""
+
+    def __init__(
+        self,
+        *,
+        profile: Mapping[str, Any] | None = None,
+        catalog: CatalogPort | None = None,
+        cart: CartPort | None = None,
+        checkout: CheckoutPort | None = None,
+        order: OrderPort | None = None,
+        payment: PaymentPort | None = None,
+        signer: Signer | None = None,
+        keys: Signer | None = None,
+        outbox: OutboxStore | None = None,
+        clock: Clock | None = None,
+        supported_versions: Sequence[str] = (DEFAULT_UCP_VERSION,),
+        extensions: Sequence[CheckoutExtension] = (),
+        complete_checkout_enabled: bool = True,
+        handoff_base_url: str | None = None,
+    ) -> None:
+        resolved_keys = signer if signer is not None else keys
+        self._base_profile = dict(profile) if profile is not None else {}
+        self.catalog = catalog
+        self.cart = cart
+        self.checkout = checkout
+        self.order = order
+        self.payment = payment
+        self.keys: Signer | None = resolved_keys
+        self.outbox = outbox
+        self._clock = clock or SystemClock()
+        self.supported_versions = tuple(supported_versions)
+        names = [ext.name for ext in extensions]
+        fields = [ext.field for ext in extensions]
+        if len(set(names)) != len(names) or len(set(fields)) != len(fields):
+            raise ValueError("Checkout extensions must have unique names and wire fields")
+        for ext in extensions:
+            ext.validate(resolved_keys)
+        self.extensions: tuple[CheckoutExtension, ...] = tuple(extensions)
+        self.complete_checkout_enabled = complete_checkout_enabled
+        self.handoff_base_url = handoff_base_url
+
+    @property
+    def signer(self) -> Signer | None:
+        """Return the configured merchant `Signer`."""
+        return self.keys
+
+    @signer.setter
+    def signer(self, value: Signer | None) -> None:
+        self.keys = value
+
+    def create_pipeline(
+        self,
+        *,
+        config: PipelineConfig | None = None,
+        idempotency: IdempotencyStore | None = None,
+        audit: AuditStore | None = None,
+        profile_fetcher: ProfileFetcher | None = None,
+        rate_limiter: RateLimiter | None = None,
+    ) -> RequestPipeline:
+        """Build a `RequestPipeline` bound to this `MerchantServer`."""
+        from ucp.server.pipeline import RequestPipeline
+
+        return RequestPipeline(
+            self,
+            config=config,
+            idempotency=idempotency,
+            audit=audit,
+            profile_fetcher=profile_fetcher,
+            rate_limiter=rate_limiter,
+            clock=self._clock,
+        )
+
+    def asgi_app(
+        self,
+        *,
+        public_base_url: str = "https://shop.example",
+        rest_prefix: str | None = "/ucp",
+        mcp_path: str | None = "/mcp",
+        pipeline: RequestPipeline | None = None,
+        config: PipelineConfig | None = None,
+        idempotency: IdempotencyStore | None = None,
+        audit: AuditStore | None = None,
+        profile_fetcher: ProfileFetcher | None = None,
+        rate_limiter: RateLimiter | None = None,
+        trusted_proxies: Iterable[str] = (),
+    ) -> ASGIApp:
+        """Build a zero-dependency ASGI app serving discovery, REST, and/or stateless MCP."""
+        from ucp.transports._asgi import create_ucp_asgi_app
+
+        resolved_pipe = pipeline or self.create_pipeline(
+            config=config,
+            idempotency=idempotency,
+            audit=audit,
+            profile_fetcher=profile_fetcher,
+            rate_limiter=rate_limiter,
+        )
+        return create_ucp_asgi_app(
+            resolved_pipe,
+            public_base_url=public_base_url,
+            rest_prefix=rest_prefix,
+            mcp_path=mcp_path,
+            trusted_proxies=trusted_proxies,
+        )
+
+    def advertised_capabilities(self) -> dict[str, list[dict[str, Any]]]:
+        """Only advertise capabilities backed by a configured port."""
+        caps: dict[str, list[dict[str, Any]]] = {}
+        versions = [{"version": v} for v in self.supported_versions]
+        for name, port in (
+            ("dev.ucp.shopping.catalog", self.catalog),
+            ("dev.ucp.shopping.cart", self.cart),
+            ("dev.ucp.shopping.checkout", self.checkout),
+            ("dev.ucp.shopping.order", self.order),
+        ):
+            if port is not None:
+                caps[name] = list(versions)
+        for ext in self.extensions:
+            if ext.extends in caps:
+                caps[ext.name] = [
+                    {"version": v, "extends": ext.extends} for v in self.supported_versions
+                ]
+        return caps
+
+    async def profile_document(
+        self,
+        *,
+        mcp_endpoint: str | None = None,
+        rest_endpoint: str | None = None,
+    ) -> dict[str, Any]:
+        """Build the live `/.well-known/ucp` JSON document including public JWKs."""
+        ucp_meta = self._base_profile.get("ucp") or {}
+        services: dict[str, Any] = dict(ucp_meta.get("services") or {})
+        if mcp_endpoint or rest_endpoint:
+            entries: list[dict[str, Any]] = []
+            for v in self.supported_versions:
+                if mcp_endpoint:
+                    entries.append({"version": v, "transport": "mcp", "endpoint": mcp_endpoint})
+                if rest_endpoint:
+                    entries.append({"version": v, "transport": "rest", "endpoint": rest_endpoint})
+            services[SHOPPING_SERVICE] = entries
+
+        jwks = published_jwks(self.keys) if self.keys is not None else []
+        return build_ucp_profile(
+            version=self.supported_versions[0] if self.supported_versions else DEFAULT_UCP_VERSION,
+            supported_versions=self.supported_versions,
+            services=services,
+            capabilities=self.advertised_capabilities(),
+            payment_handlers=ucp_meta.get("payment_handlers"),
+            keys=jwks,
+        )
+
+    def extension_fields(self) -> frozenset[str]:
+        """Checkout wire fields owned by registered extensions."""
+        return frozenset(ext.field for ext in self.extensions)
+
+    def _strip_extensions(self, snapshot: dict[str, Any]) -> dict[str, Any]:
+        for name in self.extension_fields():
+            snapshot.pop(name, None)
+        return snapshot
+
+    async def handle_operation(
+        self,
+        operation: str,
+        payload: dict[str, Any],
+        ctx: RequestContext,
+    ) -> dict[str, Any]:
+        """Dispatch a logical UCP operation to the corresponding port with guards."""
+        if operation.endswith("_checkout"):
+            return await self._checkout(operation, payload, ctx)
+        match operation:
+            case "search_catalog":
+                return await _require_port(self.catalog, "Catalog").search(
+                    payload.get("catalog") or payload, ctx
+                )
+            case "lookup_catalog":
+                cat = payload.get("catalog") or payload
+                return await _require_port(self.catalog, "Catalog").lookup(
+                    list(cat.get("ids") or []), ctx
+                )
+            case "get_product":
+                cat_port = _require_port(self.catalog, "Catalog")
+                cat = payload.get("catalog") or payload
+                pid = str(cat.get("id") or "")
+                if not pid:
+                    raise UCPError("get_product requires 'id'", code=400, reason="invalid_request")
+                return await cat_port.get_product(pid, ctx)
+
+            case "create_cart":
+                return await _require_port(self.cart, "Cart").create(
+                    validate_patch(operation, payload), ctx
+                )
+            case "get_cart":
+                return await _require_port(self.cart, "Cart").get(str(payload["id"]), ctx)
+            case "update_cart":
+                return await _require_port(self.cart, "Cart").update(
+                    str(payload["id"]), validate_patch(operation, payload), ctx
+                )
+            case "cancel_cart":
+                return await _require_port(self.cart, "Cart").cancel(str(payload["id"]), ctx)
+
+            case "get_order":
+                return await _require_port(self.order, "Order").get(str(payload["id"]), ctx)
+
+            case _:
+                raise UCPError(
+                    f"Unknown UCP operation: {operation!r}", code=404, reason="unknown_operation"
+                )
+
+    async def _checkout(
+        self, operation: str, payload: dict[str, Any], ctx: RequestContext
+    ) -> dict[str, Any]:
+        port = _require_port(self.checkout, "Checkout")
+        required = frozenset(ext.name for ext in self.extensions if ext.requires(ctx))
+        if operation == "create_checkout":
+            snapshot = await port.price(validate_patch(operation, payload), ctx)
+            return await self._offer(port, snapshot, ctx, required, None)
+        if operation not in {
+            "get_checkout",
+            "update_checkout",
+            "cancel_checkout",
+            "complete_checkout",
+        } or not payload.get("id"):
+            raise UCPError("Invalid checkout operation", code=400)
+        cid = str(payload["id"])
+        record = await port.load(cid, ctx)
+        existing = record.snapshot
+        if operation == "get_checkout":
+            return existing
+        guard_checkout_mutable(existing["status"])
+        version = existing["version"]
+        patch = (
+            validate_patch(operation, payload, extension_fields=self.extension_fields())
+            if operation != "cancel_checkout"
+            else {}
+        )
+        if patch.pop("version", version) != version:
+            raise ConflictError("Checkout version mismatch", reason="version_conflict")
+        if operation == "cancel_checkout":
+            return (await self._transition(port, record, "canceled")).snapshot
+        if operation == "update_checkout":
+            return await self._update_checkout(
+                port, cid, record, patch, ctx, required=required, version=version
+            )
+        return await self._complete_checkout(port, record, patch, ctx, required=required)
+
+    async def _update_checkout(
+        self,
+        port: CheckoutPort,
+        cid: str,
+        record: CheckoutRecord,
+        patch: dict[str, Any],
+        ctx: RequestContext,
+        *,
+        required: frozenset[str],
+        version: int,
+    ) -> dict[str, Any]:
+        existing = record.snapshot
+        updated = await port.price(patch, ctx, existing)
+        if updated.get("id") != cid:
+            raise UCPError("Checkout identity changed", code=500)
+        transition(existing["status"], updated["status"])
+        return await self._offer(port, updated, record.owner, record.locked | required, version)
+
+    async def _complete_checkout(
+        self,
+        port: CheckoutPort,
+        record: CheckoutRecord,
+        patch: dict[str, Any],
+        ctx: RequestContext,
+        *,
+        required: frozenset[str],
+    ) -> dict[str, Any]:
+        existing = record.snapshot
+        if not self.complete_checkout_enabled:
+            raise UCPError("Checkout completion disabled", code=503, reason="checkout_disabled")
+        if self.payment is None:
+            if self.handoff_base_url and existing.get("continue_url"):
+                return existing
+            raise UCPError("No payment provider configured", code=503, reason="checkout_disabled")
+        if existing["status"] != "ready_for_complete" or record.approved_total is None:
+            raise ConflictError("Checkout is not ready for payment")
+        verify_totals_unchanged(record.approved_total, payment_total(existing))
+        registered = {ext.name for ext in self.extensions}
+        if missing := record.locked - registered:
+            # Fail closed: a security-locked checkout never completes without its extension.
+            raise UCPError(
+                f"Checkout is locked by unavailable extension(s): {sorted(missing)}",
+                code=503,
+                reason="extension_unavailable",
+            )
+        gating = [
+            ext
+            for ext in self.extensions
+            if ext.name in record.locked or ext.name in required or ext.field in patch
+        ]
+        if len(gating) > 1:
+            raise UCPError(
+                "Only one checkout extension may gate completion",
+                code=400,
+                reason="invalid_request",
+            )
+        if not gating:
+            return await self._authorize_and_finish(port, record, self.payment, patch, None)
+        ext = gating[0]
+        signer = _require_port(self.keys, ext.name)
+        try:
+            authorizer = await ext.prepare(
+                record, patch, signer=signer, payment=self.payment, ctx=ctx
+            )
+            result = await self._authorize_and_finish(port, record, self.payment, patch, authorizer)
+        except UCPError as exc:
+            block = await ext.attest(patch, None, error=exc, signer=signer, ctx=ctx)
+            if block is not None:
+                exc.details[ext.field] = block
+            raise
+        if result.get("status") != "completed":
+            return result
+        block = await ext.attest(patch, result, error=None, signer=signer, ctx=ctx)
+        return result if block is None else {**result, ext.field: block}
+
+    async def _authorize_and_finish(
+        self,
+        port: CheckoutPort,
+        record: CheckoutRecord,
+        provider: PaymentPort,
+        patch: dict[str, Any],
+        authorizer: Authorizer | None,
+    ) -> dict[str, Any]:
+        if checkout_expired(record.snapshot, self._clock.utc_now()):
+            raise ConflictError("Checkout has expired", reason="checkout_expired")
+        # Commit the attempt and consume any challenge before calling the provider.
+        key = new_id("pay_")
+        pending = await self._transition(
+            port, replace(record, payment_key=key), "complete_in_progress"
+        )
+        try:
+            if authorizer is not None:
+                result = await authorizer(key)
+            else:
+                result = await provider.authorize(record.snapshot, patch.get("payment", {}), key)
+        except TimeoutError:
+            return pending.snapshot
+        except UCPError as exc:
+            if exc.code in (400, 402):
+                await self._transition(port, pending, "incomplete")
+            raise
+        if result.get("status") in ("failed", "declined"):
+            await self._transition(port, pending, "incomplete")
+            raise UCPError("Payment declined", code=402, reason="payment_declined")
+        if result.get("status") != "authorized":
+            return pending.snapshot
+        return await self._finish(port, pending)
+
+    async def _offer(
+        self,
+        port: CheckoutPort,
+        snapshot: dict[str, Any],
+        owner: RequestContext,
+        required: frozenset[str],
+        version: int | None,
+    ) -> dict[str, Any]:
+        cid = snapshot.get("id")
+        if not cid:
+            raise UCPError("Missing checkout ID", code=500)
+        snapshot = self._strip_extensions({**snapshot, "version": (version or 0) + 1})
+        if self.payment is None and self.handoff_base_url:
+            snapshot = handoff_checkout(
+                snapshot, continue_url=f"{self.handoff_base_url.rstrip('/')}/{cid}"
+            )
+        seals: dict[str, str] = {}
+        for ext in self.extensions:
+            if ext.name in required:
+                signer = _require_port(self.keys, ext.name)
+                block, seals[ext.name] = await ext.seal(snapshot, signer=signer, ctx=owner)
+                snapshot[ext.field] = block
+        record = CheckoutRecord(
+            owner,
+            snapshot,
+            payment_total(snapshot),
+            locked=required,
+            seals=frozendict(seals),
+        )
+        await port.save(record, expected_version=version)
+        return snapshot
+
+    async def _transition(
+        self, port: CheckoutPort, record: CheckoutRecord, status: str
+    ) -> CheckoutRecord:
+        old = record.snapshot
+        snapshot = {
+            **old,
+            "status": transition(old["status"], status),
+            "version": old["version"] + 1,
+        }
+        self._strip_extensions(snapshot)
+        if record.pending_order:
+            snapshot["order"] = {
+                "id": record.pending_order["id"],
+                "permalink_url": record.pending_order["permalink_url"],
+            }
+        updated = replace(record, snapshot=snapshot, seals=frozendict())
+        await port.save(updated, expected_version=old["version"])
+        return updated
+
+    async def _finish(self, port: CheckoutPort, record: CheckoutRecord) -> dict[str, Any]:
+        snapshot = record.snapshot
+        order = None
+        if self.order is not None:
+            order = {
+                k: snapshot[k] for k in ("ucp", "currency", "line_items", "totals") if k in snapshot
+            }
+            oid = new_id("ord_")
+            order.update(
+                id=oid,
+                checkout_id=snapshot["id"],
+                permalink_url=self.order.permalink(oid, record.owner),
+                fulfillment={},
+                line_items=[
+                    {
+                        **line,
+                        "quantity": {"total": line["quantity"], "fulfilled": 0},
+                        "status": "processing",
+                    }
+                    for line in snapshot["line_items"]
+                ],
+            )
+            WireOrder.model_validate(order)
+        completed = await self._transition(port, replace(record, pending_order=order), "completed")
+        return await self._publish(port, completed)
+
+    async def _publish(self, port: CheckoutPort, record: CheckoutRecord) -> dict[str, Any]:
+        # Retain the snapshot for reconciliation until both idempotent writes succeed.
+        order = record.pending_order
+        if order:
+            await _require_port(self.order, "Order").put(order, record.owner)
+            if self.outbox and record.owner.webhook_url:
+                await self.outbox.enqueue(
+                    OutboxEvent(
+                        event_id=f"evt_{order['id']}",
+                        destination_url=record.owner.webhook_url,
+                        payload={"event_type": "order.created", "order": order},
+                        created_at=self._clock.utc_now().timestamp(),
+                    )
+                )
+            await port.save(
+                replace(record, pending_order=None), expected_version=record.snapshot["version"]
+            )
+        return record.snapshot
+
+    async def reconcile_checkout(
+        self, checkout_id: str, ctx: RequestContext | None = None
+    ) -> dict[str, Any]:
+        """Trusted workers may omit ctx to use the recorded owner."""
+        port = _require_port(self.checkout, "Checkout")
+        record = await port.load(checkout_id, ctx)
+        if record.snapshot["status"] != "complete_in_progress":
+            return await self._publish(port, record)
+        if record.approved_total is None:
+            raise ConflictError("Missing approved checkout total", reason="price_changed")
+        verify_totals_unchanged(record.approved_total, payment_total(record.snapshot))
+        if not record.payment_key or not self.payment:
+            raise UCPError("Missing payment reference or provider", code=503)
+        status = (await self.payment.status(record.payment_key)).get("status")
+        if status == "authorized":
+            return await self._finish(port, record)
+        if status in ("failed", "declined"):
+            return (await self._transition(port, record, "incomplete")).snapshot
+        return record.snapshot
+
+
+Shop = MerchantServer

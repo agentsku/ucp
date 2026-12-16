@@ -1,0 +1,49 @@
+# AGENTS.md — Design & Architecture Guidelines
+
+Guidelines for agents working on `ucp` (Python 3.15+, UCP `2026-08-25`).
+AP2 (`v0.2`) lives in the separate [`ap2`](https://github.com/agentsku/ap2) repository, which depends on `ucp`.
+
+## 1. Hexagonal Architecture & Dependency Rule
+
+- Keep dependencies pointing inward: `core/`, `protocol/`, and `jose.py` **must not** import `transports/`, `server/`, `client/`, web frameworks, HTTP clients (`httpx2`/`httpcore2`), or concrete store/payment adapters.
+- `ucp` **must never import `ap2`** (or any other extension package). Extensions depend on `ucp`, never the reverse.
+- Maintain zero application coupling: no hardcoded store logic, currencies, or storefront rules.
+- Both REST (`transports/rest.py`) and MCP (`transports/mcp.py`) server apps are minimal zero-dependency ASGI 3.0 callables feeding the same 12-step `RequestPipeline` and `Shop` facade.
+
+## 2. Extension Registry (Open/Closed)
+
+- Server extensions implement `ucp.server.CheckoutExtension` (`name`, `extends`, `field`, `validate`, `requires`, `seal`, `prepare`); agent extensions implement `ucp.client.ClientExtension` (`name`, `verify_response`). `Shop` and `UCPClient` must stay extension-agnostic — no extension-specific branches.
+- An extension's wire `field` is server-owned everywhere except `complete_checkout` (`ucp.protocol.operations.EXTENSIBLE_OPERATIONS`); the owning extension validates its own block.
+- Offers are stripped of extension fields before sealing; every state change clears `CheckoutRecord.seals`.
+- **Fail closed**: a checkout in `CheckoutRecord.locked` never completes without its registered extension (`503 extension_unavailable`), and at most one extension may gate a completion.
+
+## 3. Minor-Unit Money & Pricing Authority
+
+- `Money` stores exact non-negative integer minor units (`amount_minor`, alias `amount`) and a validated 3-letter ISO 4217 `currency`. Strictly reject floats, booleans, and non-monetary codes.
+- All UCP `2026-08-25` wire amounts are integer minor units.
+- The server (`Shop` / `CheckoutPort`) is the single source of truth for prices and totals. Persist the approved total, version, principal, extension locks & seals, and payment reference in `CheckoutRecord`, and reject completion if totals drift.
+
+## 4. Fail-Closed Security, Idempotency & Outbound HTTP
+
+- **Auth & ownership**: `RequestPipeline` fails closed when unconfigured. Enforce RFC 9421 request signatures (signed `created` timestamp, max 5m age / 1m forward skew) and tenant/principal ownership on every cart, checkout, and order operation. Request models must reject server-owned fields.
+- **Idempotency & concurrency**: Reserve keys by `(tenant, authenticated_profile_url, operation, idempotency_key)` and hash canonical JSON arguments (including resource ID, excluding transport metadata / JSON-RPC envelope ID). Return HTTP 409 (`idempotency_conflict` / `idempotency_in_progress`) on mismatch or active lease.
+- **Atomic checkout & payment**: Checkout replacements must atomically check owner and version (CAS). Run extension verification (`prepare`) and persist the payment reference **before** calling `PaymentPort` so provider timeouts remain pending for `shop.reconcile_checkout` instead of permitting duplicate payments.
+- **SSRF boundary**: Outbound calls require HTTPS with connect-time IP checks (`make_guarded_client()` using `httpx2` + `httpcore2`), redirects disabled, environment proxies disabled, identity encoding (reject compressed responses), and bounded response sizes.
+
+## 5. Protocol Facades & Wire Models
+
+- **Wire anti-corruption (`protocol/versions.py`)**: Map official `ucp-sdk` (`2026-08-25`) models into normalized domain models while preserving the original `raw` dict so field-dropping never breaks RFC 8785 JCS signatures computed by extensions.
+- **JOSE & RFC 9421 (`jose.py`, `protocol/signatures.py`)**: Keep thin in-house facades over `joserfc`, `rfc8785`, and `http-sf`. Allow only EC P-256/P-384/P-521 (`ES256`/`ES384`/`ES512`) and `Ed25519` (accepting legacy `EdDSA`).
+
+## 6. Python 3.15+ Conventions & Verification
+
+- Target Python 3.15+ idioms where appropriate (PEP 810 `lazy import`, PEP 814 `frozendict`, PEP 661 `UNSET` sentinel, PEP 695 generics).
+- Run all checks before completing work:
+  ```bash
+  uv run ruff check .
+  uv run ruff format --check .
+  uv run deptry src
+  uv run ty check
+  uv run pytest
+  ```
+- Maintain test coverage at or above the configured `95%` threshold. Test the extension registry with toy extensions, never with `ap2`.

@@ -1,0 +1,88 @@
+[project]
+name = "ucp"
+version = "0.1.0"
+description = "Python client & server runtime for the Universal Commerce Protocol (UCP 2026-08-25) — MCP & REST transports, RFC 9421 signatures, SSRF-safe discovery, and a pluggable extension registry."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.15"
+keywords = [
+    "ucp",
+    "universal-commerce-protocol",
+    "agentic-commerce",
+    "mcp",
+    "rfc9421",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Internet :: WWW/HTTP",
+    "Topic :: Security :: Cryptography",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
+]
+dependencies = [
+    "http-sf>=1.5,<2",
+    "joserfc>=1.8,<2",
+    "pydantic>=2.14,<3",
+    "rfc8785>=0.1.4",
+    "ucp-sdk>=20260825.0.0,<20260826",
+]
+
+[project.optional-dependencies]
+http = ["httpcore2>=2.18.1,<2.19", "httpx2>=2.18.1,<2.19", "moka-py>=0.5.0"]
+all = ["httpcore2>=2.18.1,<2.19", "httpx2>=2.18.1,<2.19", "moka-py>=0.5.0"]
+
+[project.urls]
+Homepage = "https://github.com/agentsku/ucp"
+Repository = "https://github.com/agentsku/ucp"
+Issues = "https://github.com/agentsku/ucp/issues"
+
+[dependency-groups]
+dev = [
+    "deptry>=0.25.1",
+    "hypothesis>=6.173.2",
+    "mcp>=2.3.0,<3",
+    "pytest>=9.2",
+    "pytest-asyncio>=1.5",
+    "pytest-cov>=7.1",
+    "ruff>=0.17.7",
+    "ty>=1.4",
+]
+
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "--cov=ucp --cov-report=term-missing"
+
+[tool.coverage.run]
+branch = true
+source = ["src/ucp"]
+
+[tool.coverage.report]
+fail_under = 95
+show_missing = true
+exclude_lines = [
+    "pragma: no cover",
+    "if TYPE_CHECKING:",
+    "\\.\\.\\.",
+]
+
+[tool.ruff]
+target-version = "py315"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "S", "ASYNC", "SIM", "RUF"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
