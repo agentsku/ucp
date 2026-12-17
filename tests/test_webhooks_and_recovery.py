@@ -1,4 +1,4 @@
-"""Phase 3C: caller-bound webhooks (SEC-08), bounded delivery (SEC-18)."""
+"""Phase 3C: caller-bound webhooks (SEC-08), bounded delivery (SEC-18), Location and Ask (PROTO-14)."""
 
 from __future__ import annotations
 
@@ -89,6 +89,11 @@ async def test_negotiation_binds_the_order_webhook_to_the_caller():
 
 
 async def test_outbox_delivery_is_bounded_and_never_follows_redirects():
+    """Checks, in order:
+
+    - Parallel, but never more than `concurrency`.
+    - The redirected event is dead-lettered, not followed.
+    """
     outbox = FakeOutboxStore()
     for n in range(6):
         await outbox.enqueue(
@@ -118,15 +123,13 @@ async def test_outbox_delivery_is_bounded_and_never_follows_redirects():
             max_retries=0,
             max_attempts=1,
         )
-    assert sent == 5 and peak == 2  # parallel, but never more than `concurrency`
-    assert await outbox.pending() == []  # the redirected event is dead-lettered, not followed
+    assert sent == 5 and peak == 2
+    assert await outbox.pending() == []
     with pytest.raises(ValueError, match="concurrency"):
         await dispatch_outbox(
             outbox, http=http, signer=LocalSigner.generate(kid="s"), concurrency=0
         )
 
-
-# -- PROTO-14: Location and Ask (dev.ucp.common) ---------------------------------------------
 
 COMMON_CAPS = {
     "dev.ucp.common.location.search": [{"version": "2026-08-25"}],
@@ -225,6 +228,7 @@ async def test_location_and_ask_require_negotiation():
 
 
 async def test_mcp_lists_common_tools_with_official_schemas():
+    """No catalog port registered."""
     agent = FakeAgentIdentity.create()
     app, _ = _common_app(agent)
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url=BASE) as http:
@@ -233,6 +237,6 @@ async def test_mcp_lists_common_tools_with_official_schemas():
         ).json()["result"]["tools"]
     by_name = {t["name"]: t for t in tools}
     assert {"search_locations", "lookup_locations", "ask_business"} <= set(by_name)
-    assert "search_catalog" not in by_name  # no catalog port registered
+    assert "search_catalog" not in by_name
     ask_schema = by_name["ask_business"]["inputSchema"]["properties"]["ask"]
     assert ask_schema["required"] == ["query"]

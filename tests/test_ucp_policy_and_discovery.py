@@ -17,7 +17,7 @@ from ucp.protocol import (
 from ucp.protocol.policy import clean_url, is_forbidden_ip, normalize_authority
 from ucp.protocol.versions import _map_options, parse_wire_money
 
-AP2_EXTENSION = "dev.ucp.common.payment.ap2_mandate"  # sample extension name
+AP2_EXTENSION = "dev.ucp.common.payment.ap2_mandate"
 
 
 def test_allowlist_and_ssrf_host_policy_validation() -> None:

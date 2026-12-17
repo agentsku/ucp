@@ -216,8 +216,11 @@ def _map_ucp_variant(v: Any, *, default_currency: str, parent_handle: str) -> Va
 
 
 def parse_catalog_item(raw: dict[str, Any], *, merchant_host: str) -> CatalogItem | None:
-    """Map a UCP 2026-08-25 catalog product object to a normalized `CatalogItem`."""
-    # Strict JSON accepts wire dates and URLs while rejecting coercion of minor units.
+    """Map a UCP 2026-08-25 catalog product object to a normalized `CatalogItem`.
+
+    Validation runs in strict JSON mode: wire dates and URLs are accepted, coerced minor-unit
+    amounts are not.
+    """
     try:
         p = _PRODUCT.validate_json(json_compact(raw), strict=True)
     except ValidationError:

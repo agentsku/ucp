@@ -23,7 +23,7 @@ from ucp.protocol import (
 )
 from ucp.protocol.checkout import extract_checkout_total
 
-AP2_EXTENSION = "dev.ucp.common.payment.ap2_mandate"  # sample extension name
+AP2_EXTENSION = "dev.ucp.common.payment.ap2_mandate"
 
 
 def test_money_arithmetic_and_strict_validation() -> None:

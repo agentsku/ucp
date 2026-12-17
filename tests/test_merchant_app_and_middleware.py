@@ -104,6 +104,7 @@ async def _invoke(app: MerchantApp, agent: FakeAgentIdentity, operation: str, pa
 
 
 async def test_decorated_merchant_app_serves_discovery_and_signed_operations():
+    """Nothing registered, nothing advertised."""
     agent = FakeAgentIdentity.create()
     app = _decorated_app(agent)
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url=BASE) as http:
@@ -112,7 +113,7 @@ async def test_decorated_merchant_app_serves_discovery_and_signed_operations():
     assert {"dev.ucp.shopping.catalog", "dev.ucp.shopping.cart", "dev.ucp.shopping.checkout"} <= (
         set(caps)
     )
-    assert "dev.ucp.shopping.order" not in caps  # nothing registered, nothing advertised
+    assert "dev.ucp.shopping.order" not in caps
     services = profile["ucp"]["services"]["dev.ucp.shopping"]
     assert {s["transport"] for s in services} == {"rest", "mcp"}
 
@@ -194,13 +195,13 @@ async def test_stale_or_unsigned_requests_never_trigger_a_profile_fetch():
 
 
 async def test_mutations_fail_closed_without_an_idempotency_store():
+    """Development mode without keys runs mutations without deduplication."""
     agent = FakeAgentIdentity.create()
     app = _decorated_app(agent, idempotency=None)
     with pytest.raises(UCPError) as error:
         await _invoke(app, agent, "create_cart", {"cart": {"line_items": []}})
     assert error.value.http_status == 503 and error.value.reason == "idempotency_unavailable"
     assert await _invoke(app, agent, "search_catalog", {"catalog": {"query": "x"}}) is not None
-    # Development mode without keys runs mutations without deduplication.
     dev = RequestPipeline(create_fake_shop(), config=PipelineConfig.insecure_dev())
     request = PipelineRequest(
         "create_cart", "POST", BASE, {"ucp-agent": 'profile="https://a.example"'}, b"{}",

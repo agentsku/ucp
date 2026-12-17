@@ -17,10 +17,8 @@ SEVERITIES: frozenset[str] = frozenset(
 _RETRYABLE_STATUSES = frozenset({409, 425, 429, 502, 503, 504})
 _RESERVED_DETAIL_KEYS = frozenset({"messages", "status", "ucp"})
 _SECRET_PATTERNS = (
-    # Compact/detached JWS, JWT, SD-JWT presentations (base64url segments joined by . or ~).
     re.compile(r"[A-Za-z0-9_-]{8,}(?:[.~][A-Za-z0-9_-]*){2,}~?"),
     re.compile(r"-----BEGIN [A-Z ]+-----.*?-----END [A-Z ]+-----", re.DOTALL),
-    # key=value / "key": "value" pairs for credential-bearing fields.
     re.compile(
         r"""(?i)(["']?(?:token|credential|authorization|password|secret|"""
         r"""checkout_mandate|merchant_authorization|signature)["']?\s*[:=]\s*)"""

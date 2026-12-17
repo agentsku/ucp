@@ -49,11 +49,14 @@ class MokaReplayCache:
 async def _post_webhook(
     http: httpx2.AsyncClient, url: str, body: bytes, headers: dict[str, str]
 ) -> bool:
+    """POST one signed webhook (SEC-18).
+
+    Redirects are never followed (a 3xx is a failed delivery) and the response body is never read,
+    so a hostile receiver cannot stream an unbounded reply into memory.
+    """
     from ucp.client.profile_fetcher import check_transport
 
     check_transport(http, url)
-    # SEC-18: no redirects (a 3xx is a failed delivery, never followed) and the response body
-    # is never read, so a hostile receiver cannot stream an unbounded reply into memory.
     async with (
         asyncio.timeout(10),
         http.stream("POST", url, content=body, headers=headers, follow_redirects=False) as resp,

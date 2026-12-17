@@ -79,6 +79,9 @@ def validate_patch(
 
     On `complete_checkout`, top-level objects named in `extension_fields` pass through for
     the owning `CheckoutExtension` to validate; everywhere else they are server-owned.
+
+    Fields starting with `_` are private server state and always rejected. Values are validated in
+    strict mode, so `true` is not a quantity.
     """
     body_key = ROUTES[operation][2]
     body = payload.get(body_key or "", {})
@@ -93,7 +96,6 @@ def validate_patch(
     version = body.get("version")
     if (
         (SERVER_OWNED_FIELDS | extension_fields) & body.keys()
-        # `_`-prefixed fields are private server state; no UCP field starts with `_`.
         or any(isinstance(k, str) and k.startswith("_") for k in body)
         or _owned_nested(body)
         or (version is not None and (type(version) is not int or version < 1))
@@ -102,9 +104,9 @@ def validate_patch(
     for name, value in body.items():
         adapter = _field_adapter(operation, name)
         if adapter is None:
-            continue  # an extension's field: the owning extension or port interprets it
+            continue
         try:
-            adapter.validate_json(json_compact(value), strict=True)  # `true` is no quantity
+            adapter.validate_json(json_compact(value), strict=True)
         except ValidationError as exc:
             raise UCPError(f"Invalid {name!r} field", code=400, reason="invalid_request") from exc
     return {**body, **blocks}
@@ -113,6 +115,7 @@ def validate_patch(
 def input_schema(
     operation: str, *, extension_fields: frozenset[str] = frozenset()
 ) -> dict[str, Any]:
+    """JSON Schema of an operation's MCP tool arguments, built from the official request models."""
     body_key = ROUTES[operation][2]
     properties: dict[str, Any] = {"meta": {"type": "object"}}
     definitions = {}
@@ -148,12 +151,13 @@ ROUTES: frozendict[str, tuple[str, str, str | None]] = frozendict(
         "complete_checkout": ("POST", "/checkout-sessions/{id}/complete", "checkout"),
         "cancel_checkout": ("POST", "/checkout-sessions/{id}/cancel", None),
         "get_order": ("GET", "/orders/{id}", None),
-        # dev.ucp.common service: read-only discovery and Q&A (PROTO-14).
         "search_locations": ("POST", "/locations/search", "location"),
         "lookup_locations": ("POST", "/locations/lookup", "location"),
         "ask_business": ("POST", "/ask", "ask"),
     }
 )
+"""Operation name to (HTTP method, REST path, body key). Location and Ask belong to the read-only
+`dev.ucp.common` service (PROTO-14)."""
 
 OPERATION_CAPABILITIES: frozendict[str, str] = frozendict(
     {

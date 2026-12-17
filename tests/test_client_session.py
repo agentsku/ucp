@@ -90,6 +90,7 @@ def _merchant(agent: FakeAgentIdentity, *, extra_caps: dict | None = None, **kwa
 
 @asynccontextmanager
 async def _session(app, identity, *, negotiate: Sequence[str] = (), **client_kwargs: Any):
+    """Simulate a merchant that also negotiated these toy capabilities."""
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as http:
         client = UCPClient(
             agent_profile_url=identity.profile_url,
@@ -99,7 +100,7 @@ async def _session(app, identity, *, negotiate: Sequence[str] = (), **client_kwa
             **client_kwargs,
         )
         shop = await client.connect("https://shop.example")
-        if negotiate:  # simulate a merchant that also negotiated these toy capabilities
+        if negotiate:
             extra = {name: shop.version for name in negotiate}
             shop.negotiated = replace(
                 shop.negotiated, capabilities=frozendict({**shop.negotiated.capabilities, **extra})
@@ -108,6 +109,7 @@ async def _session(app, identity, *, negotiate: Sequence[str] = (), **client_kwa
 
 
 async def test_pay_completes_with_a_deterministic_idempotency_key():
+    """Options nobody accepts."""
     agent = FakeAgentIdentity.create()
     payments = FakePaymentPort()
     async with _session(_merchant(agent, payment=payments), agent) as shop:
@@ -120,15 +122,15 @@ async def test_pay_completes_with_a_deterministic_idempotency_key():
         with pytest.raises(UCPError, match="needs `payment`"):
             await shop.pay((await shop.create_checkout(line_items=LINE)).data.id)
         fresh = (await shop.create_checkout(line_items=LINE)).data
-        with pytest.raises(UCPError, match="needs `payment`"):  # options nobody accepts
+        with pytest.raises(UCPError, match="needs `payment`"):
             await shop.pay(fresh.id, payment=fake_payment(), unknown_option=1)
 
 
 async def test_payment_extensions_plan_and_learn_the_outcome():
+    """Not negotiated with the merchant: the extension never runs."""
     agent = FakeAgentIdentity.create()
     planner = Planner()
     assert isinstance(planner, PaymentExtension)
-    # Not negotiated with the merchant: the extension never runs.
     async with _session(_merchant(agent), agent, extensions=[planner]) as shop:
         assert not shop.supports(planner.name)
         with pytest.raises(UCPError, match="needs `payment`"):
@@ -159,6 +161,7 @@ async def test_payment_extensions_plan_and_learn_the_outcome():
 
 
 async def test_session_calls_location_and_ask():
+    """The default agent profile does not declare the common capabilities."""
     agent = FakeAgentIdentity.create()
 
     class Locations:
@@ -174,7 +177,6 @@ async def test_session_calls_location_and_ask():
 
     app = _merchant(agent, extra_caps=COMMON, location=Locations(), ask=Answers())
     async with _session(app, agent) as shop:
-        # The default agent profile does not declare the common capabilities.
         with pytest.raises(UCPError, match="did not negotiate"):
             await shop.ask("Open late?")
     declared = AgentProfile(
@@ -188,6 +190,12 @@ async def test_session_calls_location_and_ask():
 
 
 async def test_profile_fetches_have_a_per_host_budget_but_cache_hits_do_not():
+    """Checks, in order:
+
+    - One cached URL: served from cache, never limited.
+    - Random paths on one host: budget exhausted.
+    - Other hosts unaffected.
+    """
     calls = 0
 
     def handler(request: httpx2.Request) -> httpx2.Response:
@@ -197,17 +205,22 @@ async def test_profile_fetches_have_a_per_host_budget_but_cache_hits_do_not():
 
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http:
         fetcher = SafeProfileFetcher(http=http, max_misses_per_host=2)
-        for _ in range(5):  # one cached URL: served from cache, never limited
+        for _ in range(5):
             await fetcher.fetch("https://agent.example/.well-known/ucp")
         await fetcher.fetch("https://agent.example/a")
-        with pytest.raises(UCPError) as error:  # random paths on one host: budget exhausted
+        with pytest.raises(UCPError) as error:
             await fetcher.fetch("https://agent.example/b")
         assert error.value.reason == "rate_limited" and error.value.http_status == 429
-        await fetcher.fetch("https://other.example/.well-known/ucp")  # other hosts unaffected
+        await fetcher.fetch("https://other.example/.well-known/ucp")
     assert calls == 3
 
 
 async def test_server_rate_limits_by_caller_host():
+    """Checks, in order:
+
+    - Rotating the profile path does not mint a fresh rate-limit bucket.
+    - Unknown profile, but it still counted.
+    """
     agent = FakeAgentIdentity.create()
     limiter = SlidingWindowRateLimiter(max_requests=2)
     app = _merchant(agent, rate_limiter=limiter)
@@ -218,11 +231,10 @@ async def test_server_rate_limits_by_caller_host():
                 endpoint=f"{BASE}/ucp",
                 operation="search_catalog",
                 payload={"catalog": {"query": "x"}},
-                # Rotating the profile path does not mint a fresh rate-limit bucket.
                 agent_profile_url=f"https://agent.example/p{n}",
             )
             if n < 2:
-                with pytest.raises(UCPError):  # unknown profile, but it still counted
+                with pytest.raises(UCPError):
                     await call
             else:
                 with pytest.raises(UCPError) as error:

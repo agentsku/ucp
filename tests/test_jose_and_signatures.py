@@ -35,7 +35,7 @@ from ucp.protocol import (
 from ucp.server import MokaReplayCache
 from ucp.transports import RESTTransport
 
-AP2_EXTENSION = "dev.ucp.common.payment.ap2_mandate"  # sample extension name
+AP2_EXTENSION = "dev.ucp.common.payment.ap2_mandate"
 
 
 @pytest.mark.parametrize("alg", ["ES256", "ES384", "ES512", "Ed25519"])
@@ -156,6 +156,11 @@ def test_jcs_rfc8785_vectors() -> None:
 
 
 async def test_rfc9421_request_signing_and_verification() -> None:
+    """Checks, in order:
+
+    - SEC-17: with a replay cache the nonce is mandatory and single-use (only once verified).
+    - SEC-03: an empty body is still a body: its digest is signed and verified.
+    """
     key = LocalSigner.generate(kid="platform-2026")
     body = b'{"query":"shoe"}'
     url = "https://shop.example:8443/ucp/catalog/search?lang=en"
@@ -213,7 +218,6 @@ async def test_rfc9421_request_signing_and_verification() -> None:
 
     fails("signature_invalid", headers={k: v for k, v in signed.items() if k != "Idempotency-Key"})
 
-    # SEC-17: with a replay cache the nonce is mandatory and single-use (only once verified).
     cache = MokaReplayCache()
     fails("signature_invalid", replay_cache=cache, headers={**signed, "Signature": "sig1=:AA==:"})
     assert verify_request(
@@ -237,7 +241,6 @@ async def test_rfc9421_request_signing_and_verification() -> None:
     with pytest.raises(ValueError, match="TTL"):
         MokaReplayCache(ttl_seconds=10).first_use("k", 60)
 
-    # SEC-03: an empty body is still a body: its digest is signed and verified.
     empty = await sign_request(method="POST", url=url, headers=headers, body=b"", signer=key)
     assert empty["Content-Digest"] == content_digest(b"")
     assert '"content-digest"' in empty["Signature-Input"]

@@ -93,7 +93,10 @@ def launch_url(
     auth: str | None = None,
     color_scheme: ColorScheme | None = None,
 ) -> str:
-    """Host side: augment the checkout's `continue_url` with the `ec_` launch parameters."""
+    """Host side: augment the checkout's `continue_url` with the `ec_` launch parameters.
+
+    Delegation identifiers are validated.
+    """
     if not _VERSION.fullmatch(version):
         raise ValueError("ec_version must be YYYY-MM-DD")
     parts = urlsplit(continue_url)
@@ -104,7 +107,7 @@ def launch_url(
     params.append(("ec_version", version))
     names = list(delegate)
     for name in names:
-        delegation_method(name)  # validates the identifier
+        delegation_method(name)
     if names:
         params.append(("ec_delegate", ",".join(names)))
     if auth:
@@ -120,6 +123,8 @@ def parse_launch(url: str, *, version: str, offered: Iterable[str] = ()) -> Embe
     `ec_version` is required and must equal the session's version (it is fixed for the session
     lifetime). Requested delegations outside `offered` (the session's `config.delegate`) are
     dropped: the embedded checkout then handles those actions with its own UI.
+
+    Unknown `ec_color_scheme` values are ignored.
     """
     query = parse_qs(urlsplit(url).query, keep_blank_values=True)
     if any(len(v) > 1 for k, v in query.items() if k.startswith("ec_")):
@@ -136,7 +141,7 @@ def parse_launch(url: str, *, version: str, offered: Iterable[str] = ()) -> Embe
         version=version,
         delegations=tuple(dict.fromkeys(d for d in requested if d in allowed)),
         auth=got.get("ec_auth") or None,
-        color_scheme=scheme if scheme in ("light", "dark") else None,  # unknown: ignored
+        color_scheme=scheme if scheme in ("light", "dark") else None,
     )
 
 

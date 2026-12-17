@@ -118,6 +118,7 @@ class MCPTransport(_HTTPTransport):
         agent_profile_url: str,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
+        """Call `operation` as an MCP `tools/call` and return its structured result."""
         key = _new_key(idempotency_key)
         req_id = new_trace_id()
         meta = {"ucp-agent": {"profile": agent_profile_url}, "idempotency-key": key}
@@ -328,6 +329,7 @@ class MCPBinding:
         return {"jsonrpc": "2.0", "id": req_id, "result": ok_result}, dict(resp.headers)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Serve one stateless MCP JSON-RPC request (Origin, routing headers and body checked)."""
         headers: dict[str, str] = scope["ucp.headers"]
         origin = headers.get("origin")
         if origin is not None:

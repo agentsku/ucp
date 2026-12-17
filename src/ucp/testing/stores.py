@@ -59,7 +59,10 @@ class FakeIdempotencyStore:
         expires_at: float,
         lease: str = "",
     ) -> IdempotencyRecord | None:
-        """Atomically reserve an idempotency key or return an active existing record."""
+        """Atomically reserve an idempotency key or return an active existing record.
+
+        Live reservations and completed responses are never evicted to make room.
+        """
         if self.fail_closed_test:
             raise StoreUnavailableError("Idempotency store is unavailable")
         compound = (caller, operation, key)
@@ -72,7 +75,6 @@ class FakeIdempotencyStore:
                 del self._records[compound]
             if len(self._records) >= self._max_entries:
                 self._prune_expired(now)
-            # Never evict a live reservation or a completed response to make room.
             if expires_at <= now or len(self._records) >= self._max_entries:
                 raise StoreUnavailableError("Cannot retain idempotency reservation")
             self._records[compound] = IdempotencyRecord(
@@ -89,6 +91,7 @@ class FakeIdempotencyStore:
             return None
 
     async def release(self, *, caller: str, operation: str, key: str, lease: str) -> None:
+        """Drop an in-progress reservation if `lease` still owns it."""
         async with self._lock:
             compound = (caller, operation, key)
             existing = self._records.get(compound)
@@ -159,6 +162,7 @@ class FakeOutboxStore:
         )
 
     async def mark_failed(self, event_id: str, *, max_attempts: int) -> None:
+        """Count a failed delivery; dead-letter the event after `max_attempts`."""
         ev = self._events[event_id]
         self._events[event_id] = replace(
             ev, attempts=ev.attempts + 1, dead_letter=ev.attempts + 1 >= max_attempts

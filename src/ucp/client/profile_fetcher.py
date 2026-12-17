@@ -94,8 +94,13 @@ class _SSRFGuardedBackend(httpcore2.AsyncNetworkBackend):
 
 
 class _GuardedTransport(httpx2.AsyncHTTPTransport):
+    """`httpx2` transport whose `httpcore2` pool connects through the SSRF-checking backend.
+
+    HTTPX2 2.18 does not expose `network_backend`, so the pool is built directly while httpx2's
+    stream and error adapters are reused.
+    """
+
     def __init__(self, resolver: HostResolver):
-        # HTTPX2 2.18 does not expose network_backend. Reuse its stream and error adapters.
         self._pool = httpcore2.AsyncConnectionPool(
             ssl_context=httpx2.create_ssl_context(trust_env=False),
             network_backend=_SSRFGuardedBackend(resolver),
@@ -108,6 +113,9 @@ class _GuardedTransport(httpx2.AsyncHTTPTransport):
 def make_guarded_client(
     *, resolver: HostResolver = _default_resolver, timeout: float = 15.0
 ) -> httpx2.AsyncClient:
+    """An `httpx2` client for untrusted hosts: IP checks at connect time, no environment proxies, no
+    redirects, identity encoding only.
+    """
     return httpx2.AsyncClient(
         transport=_GuardedTransport(resolver),
         trust_env=False,
@@ -118,6 +126,9 @@ def make_guarded_client(
 
 
 def check_transport(http: httpx2.AsyncClient, url: str) -> str:
+    """Validate `url` and refuse any client not built by `make_guarded_client()` (test transports
+    excepted); return the URL's host.
+    """
     parsed = clean_url(url)
     transport = http._transport_for_url(httpx2.URL(url))
     if not isinstance(transport, (_GuardedTransport, httpx2.MockTransport, httpx2.ASGITransport)):
@@ -126,6 +137,7 @@ def check_transport(http: httpx2.AsyncClient, url: str) -> str:
 
 
 async def read_limited(response: httpx2.Response, limit: int) -> bytes:
+    """Read at most `limit` bytes of an uncompressed response body, failing as soon as it is exceeded."""
     if response.headers.get("content-encoding", "identity").lower() != "identity":
         raise UCPError("Compressed response not permitted", code=502)
     buf = bytearray()
@@ -137,7 +149,11 @@ async def read_limited(response: httpx2.Response, limit: int) -> bytes:
 
 
 def _parse_max_age(headers: httpx2.Headers, *, cap_seconds: float) -> float:
-    # Use only the private cache lifetime. Ambiguous freshness must not extend a key's life.
+    """Cache lifetime from `Cache-Control` and `Age`, capped at `cap_seconds`.
+
+    Only the private `max-age` counts. Ambiguous freshness (`no-store`, `no-cache`, duplicate or
+    malformed values) yields 0, so it can never extend how long a key is trusted.
+    """
     lifetime = None
     for directive in headers.get_list("cache-control", split_commas=True):
         name, _, value = directive.lower().partition("=")
@@ -236,7 +252,11 @@ class SafeProfileFetcher:
         self._cache.remove(profile_url)
 
     async def fetch(self, profile_url: str, *, force_refresh: bool = False) -> dict[str, Any]:
-        """Safely fetch, validate, and TinyLFU/TTL-cache a JSON profile document."""
+        """Safely fetch, validate, and TinyLFU/TTL-cache a JSON profile document.
+
+        Only the call that started a network request records circuit-breaker success or failure for
+        the host.
+        """
         host = None
         try:
             async with (
@@ -257,7 +277,6 @@ class SafeProfileFetcher:
                     raise UCPError(
                         "Too many profile fetches for this host", code=429, reason="rate_limited"
                     )
-                # Only the worker that started a request may change its circuit.
                 host = target
                 if not self._owns_http and self._resolver is not _default_resolver:
                     await asyncio.to_thread(self.validate_url, profile_url)

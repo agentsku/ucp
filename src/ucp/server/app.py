@@ -215,8 +215,6 @@ class MerchantApp:
         self._pipeline: RequestPipeline | None = None
         self._asgi: ASGIApp | None = None
 
-    # -- Decorator registration -------------------------------------------------------------
-
     def _register[F: Callable[..., Any]](self, name: str, fn: F) -> F:
         if self._pipeline is not None:
             raise RuntimeError("Register handlers before the app serves its first request")
@@ -277,8 +275,6 @@ class MerchantApp:
         """`async (request: dict, ctx) -> dict`. Ask answers; it MUST NOT change any state."""
         return self._register("ask_business", fn)
 
-    # -- Build & serve ----------------------------------------------------------------------
-
     def _resolve_ports(self) -> dict[str, Any]:
         ports = dict(self._ports)
         for capability, names in _CAPABILITY_HANDLERS.items():
@@ -319,6 +315,7 @@ class MerchantApp:
         return self._asgi
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """ASGI entry point; compiles the app on the first request."""
         await self.asgi(scope, receive, send)
 
 

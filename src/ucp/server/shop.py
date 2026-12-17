@@ -100,7 +100,11 @@ def _require_port[P](port: P | None, capability: str) -> P:
 
 
 class MerchantServer:
-    """Hexagonal merchant server wiring capability ports, profile publication, and invariants."""
+    """Hexagonal merchant server wiring capability ports, profile publication, and invariants.
+
+    `embedded_delegate=None` disables the Embedded Checkout Protocol; a sequence (possibly empty)
+    offers it, with the delegations each session allows in `config.delegate` (PROTO-15).
+    """
 
     def __init__(
         self,
@@ -147,8 +151,6 @@ class MerchantServer:
         self.complete_checkout_enabled = complete_checkout_enabled
         self.handoff_base_url = handoff_base_url
         self.version_profiles = dict(version_profiles or {})
-        # None: no embedded checkout. A sequence (possibly empty): ECP offered, with the
-        # delegations each checkout session allows in `config.delegate` (PROTO-15).
         self.embedded_delegate = None if embedded_delegate is None else tuple(embedded_delegate)
         for name in self.embedded_delegate or ():
             delegation_method(name)
@@ -248,7 +250,10 @@ class MerchantServer:
         mcp_endpoint: str | None = None,
         rest_endpoint: str | None = None,
     ) -> dict[str, Any]:
-        """Build the live `/.well-known/ucp` JSON document including public JWKs."""
+        """Build the live `/.well-known/ucp` JSON document including public JWKs.
+
+        Location and Ask are advertised under the `dev.ucp.common` service on the same endpoints.
+        """
         ucp_meta = self._base_profile.get("ucp") or {}
         services: dict[str, Any] = dict(ucp_meta.get("services") or {})
         if mcp_endpoint or rest_endpoint:
@@ -279,7 +284,6 @@ class MerchantServer:
                 entries += [embedded_service_entry(v) for v in self.supported_versions]
             services[SHOPPING_SERVICE] = entries
             if self.location is not None or self.ask is not None:
-                # Location and Ask are bound to the dev.ucp.common service (same endpoints).
                 services[COMMON_SERVICE] = [
                     {**e, "schema": e["schema"].replace("/services/shopping/", "/services/common/")}
                     for e in entries
@@ -301,6 +305,9 @@ class MerchantServer:
 
         With no negotiated capabilities (development without a profile fetcher) the shop's
         own advertised capabilities stand in.
+
+        Checkout envelopes also name the payment handlers on offer and, when embedded checkout is
+        enabled, the per-session ECP binding the spec requires.
         """
         offered = self.advertised_capabilities()
         active = dict(ctx.negotiated_capabilities) or {
@@ -313,10 +320,10 @@ class MerchantServer:
         }
         block = dict(existing) if isinstance(existing, Mapping) else {}
         block.pop("status", None)
-        if root == CHECKOUT:  # checkout responses must name the payment handlers on offer
+        if root == CHECKOUT:
             handlers = (self._base_profile.get("ucp") or {}).get("payment_handlers") or {}
             block.setdefault("payment_handlers", dict(handlers))
-            if self.embedded_delegate is not None:  # per-session ECP availability (MUST)
+            if self.embedded_delegate is not None:
                 block["services"] = {
                     SHOPPING_SERVICE: [
                         embedded_service_entry(
@@ -341,7 +348,11 @@ class MerchantServer:
         payload: dict[str, Any],
         ctx: RequestContext,
     ) -> dict[str, Any]:
-        """Dispatch a logical UCP operation to the corresponding port with guards."""
+        """Dispatch a logical UCP operation to the corresponding port with guards.
+
+        Location and Ask are read-only by contract: their ports receive `ctx.read_only` and must
+        not change state.
+        """
         if operation.endswith("_checkout"):
             return await self._checkout(operation, payload, ctx)
         match operation:
@@ -378,7 +389,6 @@ class MerchantServer:
             case "get_order":
                 return await _require_port(self.order, "Order").get(str(payload["id"]), ctx)
 
-            # Read-only by contract: ports get `ctx.read_only` and must not change state.
             case "search_locations":
                 return await _require_port(self.location, "Location").search(
                     validate_read(operation, payload), replace(ctx, read_only=True)
@@ -400,6 +410,12 @@ class MerchantServer:
     async def _checkout(
         self, operation: str, payload: dict[str, Any], ctx: RequestContext
     ) -> dict[str, Any]:
+        """Route a checkout operation after loading the caller's record.
+
+        Completing a checkout stuck in `complete_in_progress` (for example after a gateway timeout)
+        reconciles the recorded attempt through the provider instead of failing with "not ready",
+        and never charges twice (BUG-08).
+        """
         port = _require_port(self.checkout, "Checkout")
         required = frozenset(ext.name for ext in self.extensions if ext.requires(ctx))
         if operation == "create_checkout":
@@ -418,8 +434,6 @@ class MerchantServer:
         if operation == "get_checkout":
             return existing
         if operation == "complete_checkout" and existing["status"] == "complete_in_progress":
-            # BUG-08: a retry after a gateway timeout resolves the recorded attempt through
-            # the provider instead of deadlocking on "not ready" (and never charges twice).
             return await self.reconcile_checkout(cid, ctx)
         guard_checkout_mutable(existing["status"])
         version = existing["version"]
@@ -465,6 +479,10 @@ class MerchantServer:
         *,
         required: frozenset[str],
     ) -> dict[str, Any]:
+        """Authorize payment for a ready checkout through at most one gating extension.
+
+        Fails closed: a security-locked checkout never completes without its registered extension.
+        """
         existing = record.snapshot
         if not self.complete_checkout_enabled:
             raise UCPError("Checkout completion disabled", code=503, reason="checkout_disabled")
@@ -477,7 +495,6 @@ class MerchantServer:
         verify_totals_unchanged(record.approved_total, payment_total(existing))
         registered = {ext.name for ext in self.extensions}
         if missing := record.locked - registered:
-            # Fail closed: a security-locked checkout never completes without its extension.
             raise UCPError(
                 f"Checkout is locked by unavailable extension(s): {sorted(missing)}",
                 code=503,
@@ -521,9 +538,14 @@ class MerchantServer:
         patch: dict[str, Any],
         authorizer: Authorizer | None,
     ) -> dict[str, Any]:
+        """Charge the checkout and finish it.
+
+        The attempt (payment key) is committed and any extension challenge consumed before the
+        provider is called, so a timeout leaves a reconcilable `complete_in_progress` record
+        instead of permitting a duplicate payment.
+        """
         if checkout_expired(record.snapshot, self._clock.utc_now()):
             raise ConflictError("Checkout has expired", reason="checkout_expired")
-        # Commit the attempt and consume any challenge before calling the provider.
         key = new_id("pay_")
         pending = await self._transition(
             port, replace(record, payment_key=key), "complete_in_progress"
@@ -556,11 +578,14 @@ class MerchantServer:
         required: frozenset[str],
         version: int | None,
     ) -> dict[str, Any]:
+        """Seal and persist a new offer version.
+
+        The `ucp` envelope is part of what extensions sign, so it is final before sealing.
+        """
         cid = snapshot.get("id")
         if not cid:
             raise UCPError("Missing checkout ID", code=500)
         snapshot = self._strip_extensions({**snapshot, "version": (version or 0) + 1})
-        # The envelope is part of what extensions sign, so it is final before sealing.
         snapshot["ucp"] = self.response_ucp(CHECKOUT, owner, snapshot.get("ucp"))
         if self.payment is None and self.handoff_base_url:
             snapshot = handoff_checkout(
@@ -647,7 +672,11 @@ class MerchantServer:
         return await self._publish(port, completed)
 
     async def _publish(self, port: CheckoutPort, record: CheckoutRecord) -> dict[str, Any]:
-        # Retain the snapshot for reconciliation until both idempotent writes succeed.
+        """Store the order and enqueue its webhook, then clear the pending order.
+
+        The snapshot keeps the pending order for reconciliation until both idempotent writes
+        succeed.
+        """
         order = record.pending_order
         if order:
             await _require_port(self.order, "Order").put(order, record.owner)

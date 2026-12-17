@@ -50,10 +50,13 @@ def canonical_entity_urls(name: str, version: str) -> dict[str, str]:
 
     `dev.ucp.shopping.checkout` -> `https://ucp.dev/{version}/schemas/shopping/checkout.json`.
     Other namespaces must declare their own URLs on their own origin.
+
+    Location search and lookup are published as one flat schema file each
+    (`common/location_search.json`).
     """
     if not name.startswith(UCP_AUTHORITY + "."):
         raise ValueError(f"{name} is not in the dev.ucp namespace; declare its schema URL")
-    if name in _FLAT_SCHEMAS:  # published as one flat file per capability
+    if name in _FLAT_SCHEMAS:
         return {
             "spec": f"https://ucp.dev/{version}/specification/{_FLAT_SCHEMAS[name][0]}",
             "schema": f"https://ucp.dev/{version}/schemas/{_FLAT_SCHEMAS[name][1]}",
@@ -112,6 +115,7 @@ class MerchantProfile:
         return tuple(b for b in self.bindings if b.transport == transport)
 
     def supports(self, capability: str) -> bool:
+        """True if the merchant advertises `capability` (negotiation may still exclude it)."""
         return capability in self.capabilities
 
     def capabilities_dict(self) -> dict[str, list[dict[str, Any]]]:
@@ -253,6 +257,9 @@ def _parse_bindings(
 def _parse_capabilities(
     raw_caps: Any, *, default_version: str
 ) -> frozendict[str, tuple[CapabilityDescriptor, ...]]:
+    """Parse the capability registry, dropping entities whose `schema` origin breaks namespace
+    authority (PROTO-06); their schemas are never fetched.
+    """
     caps_map: dict[str, tuple[CapabilityDescriptor, ...]] = {}
     if isinstance(raw_caps, dict):
         for name, items in raw_caps.items():
@@ -263,10 +270,7 @@ def _parse_capabilities(
                     extends=_parse_extends(item.get("extends")),
                 )
                 for item in (items if isinstance(items, list) else [items])
-                if isinstance(item, dict)
-                # PROTO-06: an entity whose schema origin does not match its namespace is
-                # rejected (and its schema never fetched).
-                and _authoritative(str(name), item)
+                if isinstance(item, dict) and _authoritative(str(name), item)
             )
             if descs:
                 caps_map[str(name)] = descs

@@ -22,6 +22,17 @@ from ucp.testing.stores import FakeIdempotencyStore
 
 
 async def test_safe_profile_fetcher_ssrf_cache_and_circuit_breaker() -> None:
+    """Checks, in order:
+
+    - Blocks non-HTTPS and private/link-local/IPv4-mapped/CGNAT DNS resolutions.
+    - Redirects blocked.
+    - Oversized body blocked while streaming.
+    - Valid fetch cached per Cache-Control max-age=60 and bounded TinyLFU.
+    - Redirect + huge + 1 cached agent fetch.
+    - Bounded eviction when exceeding max_cache_entries=2.
+    - Repeated failures trip circuit breaker, then recover with single-probe gating.
+    - Half-open allows one probe and rejects concurrent callers until resolved.
+    """
     clk = FakeClock(1000.0)
     breaker = CircuitBreaker(failure_threshold=2, recovery_timeout_seconds=30.0, clock=clk)
     hits = 0
@@ -63,7 +74,6 @@ async def test_safe_profile_fetcher_ssrf_cache_and_circuit_breaker() -> None:
             resolver=public_dns,
             breaker=breaker,
         )
-        # Blocks non-HTTPS and private/link-local/IPv4-mapped/CGNAT DNS resolutions
         with pytest.raises(UCPError, match="clean HTTPS"):
             await fetcher.fetch("http://shop.example/.well-known/ucp")
         with pytest.raises(UCPError, match="forbidden non-public IP"):
@@ -75,25 +85,21 @@ async def test_safe_profile_fetcher_ssrf_cache_and_circuit_breaker() -> None:
         with pytest.raises(UCPError, match="forbidden non-public IP"):
             await fetcher.fetch("https://cgnat.example/.well-known/ucp")
 
-        # Redirects blocked
         with pytest.raises(UCPError, match="Redirects are not permitted"):
             await fetcher.fetch("https://redir.example/redirect")
 
-        # Oversized body blocked while streaming
         with pytest.raises(UCPError, match="byte limit"):
             await fetcher.fetch("https://huge.example/huge")
 
-        # Valid fetch cached per Cache-Control max-age=60 and bounded TinyLFU
         doc = await fetcher.fetch("https://agent.example/.well-known/ucp")
         assert doc == {"keys": []}
         clk.advance(59.0)
         await fetcher.fetch("https://agent.example/.well-known/ucp")
-        assert hits == 3  # redirect + huge + 1 cached agent fetch
+        assert hits == 3
         clk.advance(2.0)
         await fetcher.fetch("https://agent.example/.well-known/ucp")
         assert hits == 4
 
-        # Bounded eviction when exceeding max_cache_entries=2
         await fetcher.fetch("https://agent2.example/.well-known/ucp")
         await fetcher.fetch("https://agent3.example/.well-known/ucp")
         fetcher._cache.run_pending_tasks()
@@ -105,7 +111,6 @@ async def test_safe_profile_fetcher_ssrf_cache_and_circuit_breaker() -> None:
             == 2
         )
 
-        # Repeated failures trip circuit breaker, then recover with single-probe gating
         for _ in range(2):
             with pytest.raises(UCPError):
                 await fetcher.fetch("https://flaky.example/fail")
@@ -115,7 +120,6 @@ async def test_safe_profile_fetcher_ssrf_cache_and_circuit_breaker() -> None:
         clk.advance(31.0)
         assert not breaker.is_open("flaky.example")
 
-        # Half-open allows one probe and rejects concurrent callers until resolved
         breaker.check("flaky.example")
         with pytest.raises(CircuitOpenError):
             breaker.check("flaky.example")
@@ -124,6 +128,7 @@ async def test_safe_profile_fetcher_ssrf_cache_and_circuit_breaker() -> None:
 
 
 async def test_ssrf_guarded_backend_and_outbox_ssrf_defense() -> None:
+    """Outbox blocks non-HTTPS / private destination URLs."""
     from ucp.client.profile_fetcher import _SSRFGuardedBackend
     from ucp.server import OutboxEvent, dispatch_outbox
     from ucp.testing.stores import FakeOutboxStore
@@ -153,7 +158,6 @@ async def test_ssrf_guarded_backend_and_outbox_ssrf_defense() -> None:
     with pytest.raises(UCPError, match="forbidden non-public IP"):
         await backend.connect_tcp("rebind.example", 443)
 
-    # Outbox blocks non-HTTPS / private destination URLs
     outbox = FakeOutboxStore()
     await outbox.enqueue(
         OutboxEvent(
@@ -172,15 +176,19 @@ async def test_ssrf_guarded_backend_and_outbox_ssrf_defense() -> None:
 
 
 async def test_retry_transport_error_http_date_and_streaming_body_limit() -> None:
+    """Checks, in order:
+
+    - HTTP-date Retry-After parsing and invalid fallback.
+    - Retries transient TransportError then succeeds.
+    - Streaming ASGI body cap aborts before reading remaining chunks.
+    """
     from ucp.transports._http_common import _retry_after, _send_with_retry
 
-    # HTTP-date Retry-After parsing and invalid fallback
     future = format_datetime(datetime.now(UTC) + timedelta(seconds=10), usegmt=True)
     delay = _retry_after(httpx2.Response(429, headers={"Retry-After": future}))
     assert delay is not None and 0.0 <= delay <= 10.0
     assert _retry_after(httpx2.Response(429, headers={"Retry-After": "not-a-date"})) is None
 
-    # Retries transient TransportError then succeeds
     calls = 0
     slept: list[float] = []
 
@@ -198,7 +206,6 @@ async def test_retry_transport_error_http_date_and_streaming_body_limit() -> Non
     assert resp.status_code == 200
     assert len(slept) == 1 and 0 <= slept[0] <= 0.1
 
-    # Streaming ASGI body cap aborts before reading remaining chunks
     from ucp.server.pipeline import PipelineConfig, RequestPipeline
     from ucp.testing import create_fake_shop
     from ucp.transports import rest
@@ -327,14 +334,17 @@ async def test_ucp_client_discovered_shop_and_profile_fetcher_edges() -> None:
 
 
 async def test_profile_fetcher_error_branches() -> None:
+    """Checks, in order:
+
+    - Ed25519 key rejected when only ECDSA is allowed.
+    - SafeProfileFetcher error branches (no-store, bad json, non-dict json, HTTP error, DNS fail).
+    """
     from ucp.jose import ECDSA_ALGORITHMS, JOSEError, jws_sign
 
-    # Ed25519 key rejected when only ECDSA is allowed
     ed_ks = KeyRing(LocalSigner.generate("Ed25519", kid="ed-1"))
     with pytest.raises(JOSEError, match="not allowed"):
         await jws_sign(b"{}", signer=ed_ks, allowed_algs=ECDSA_ALGORITHMS)
 
-    # SafeProfileFetcher error branches (no-store, bad json, non-dict json, HTTP error, DNS fail)
     def handler(request: httpx2.Request) -> httpx2.Response:
         if request.url.path == "/nostore":
             return httpx2.Response(200, json={"keys": []}, headers={"Cache-Control": "no-store"})
@@ -369,6 +379,11 @@ async def test_profile_fetcher_error_branches() -> None:
 
 
 async def test_commerce_client_circuit_breaker_and_shop_reconcile_edges() -> None:
+    """Checks, in order:
+
+    - Shop reconcile when status is not complete_in_progress is a no-op.
+    - Handoff on complete_checkout when no payment port & no payment supplied.
+    """
     from ucp.client import UCPClient
     from ucp.protocol import AgentProfile, AllowlistHostPolicy
     from ucp.server import Shop
@@ -397,7 +412,6 @@ async def test_commerce_client_circuit_breaker_and_shop_reconcile_edges() -> Non
         with pytest.raises(CircuitOpenError):
             await cc.profile("shop.example")
 
-    # Shop reconcile when status is not complete_in_progress is a no-op
     shop = create_fake_shop(with_payment=True)
     ctx = RequestContext(caller_profile_url="https://agent.example")
     chk = await shop.handle_operation(
@@ -408,7 +422,6 @@ async def test_commerce_client_circuit_breaker_and_shop_reconcile_edges() -> Non
     same = await shop.reconcile_checkout(chk["id"], ctx)
     assert same["status"] == "ready_for_complete"
 
-    # Handoff on complete_checkout when no payment port & no payment supplied
     handoff_shop = create_fake_shop(with_payment=False, handoff_base_url="https://shop.example/pay")
     c2 = await handoff_shop.handle_operation(
         "create_checkout", {"checkout": {"line_items": []}}, ctx

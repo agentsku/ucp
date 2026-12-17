@@ -21,7 +21,7 @@ from ucp.testing import (
 )
 from ucp.transports import MCPTransport, mcp
 
-AP2_EXTENSION = "dev.ucp.common.payment.ap2_mandate"  # sample extension name
+AP2_EXTENSION = "dev.ucp.common.payment.ap2_mandate"
 
 
 """Regression and branch-coverage tests for v0.2.0 security, AP2, and client updates."""
@@ -46,12 +46,17 @@ async def test_jose_crit_policy_authority_and_html_script_stripping() -> None:
 
 
 async def test_zero_dep_mcp_sse_origin_and_jsonrpc_edges() -> None:
+    """Checks, in order:
+
+    - Cross-origin and malformed Origin rejected with 403.
+    - Same-origin ping, server/discover, parse error, and invalid params.
+    - MCPTransport SSE event-stream decoding & isError=true handling.
+    """
     shop = create_fake_shop()
     app = mcp.create_app(shop, pipeline=RequestPipeline(shop, config=PipelineConfig.insecure_dev()))
     async with httpx2.AsyncClient(
         transport=httpx2.ASGITransport(app=app), base_url="https://shop.example"
     ) as http:
-        # Cross-origin and malformed Origin rejected with 403
         for bad_origin in ("https://evil.example", "://bad"):
             forbidden = await http.post(
                 "/mcp",
@@ -60,7 +65,6 @@ async def test_zero_dep_mcp_sse_origin_and_jsonrpc_edges() -> None:
             )
             assert forbidden.status_code == 403
 
-        # Same-origin ping, server/discover, parse error, and invalid params
         ok_ping = await http.post(
             "/mcp",
             headers={"Origin": "https://shop.example"},
@@ -78,7 +82,6 @@ async def test_zero_dep_mcp_sse_origin_and_jsonrpc_edges() -> None:
         )
         assert bad_params.status_code == 400 and bad_params.json()["error"]["code"] == -32602
 
-    # MCPTransport SSE event-stream decoding & isError=true handling
     def sse_handler(req: httpx2.Request) -> httpx2.Response:
         body = json.loads(req.content)
         op = body["params"]["name"]

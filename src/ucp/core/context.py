@@ -29,6 +29,7 @@ class RequestContext:
 
     @property
     def principal(self) -> tuple[str, str]:
+        """The owner key `(tenant_id, caller_profile_url)` that scopes carts, checkouts and orders."""
         return self.tenant_id, self.caller_profile_url
 
     def with_trace(self, trace_id: str | None = None) -> RequestContext:

@@ -55,6 +55,7 @@ def _dev_app(**shop_kwargs: Any):
 
 
 async def test_business_profile_matches_the_official_schema():
+    """Only `version` is supported."""
     async with httpx2.AsyncClient(
         transport=httpx2.ASGITransport(app=_dev_app()), base_url=BASE
     ) as http:
@@ -62,7 +63,7 @@ async def test_business_profile_matches_the_official_schema():
     _valid(official.ProfileBusinessSchema, doc)
     ucp = doc["ucp"]
     assert ucp["payment_handlers"] == {}
-    assert "supported_versions" not in ucp  # only `version` is supported
+    assert "supported_versions" not in ucp
     checkout = ucp["capabilities"]["dev.ucp.shopping.checkout"][0]
     assert checkout["schema"] == "https://ucp.dev/2026-08-25/schemas/shopping/checkout.json"
     assert checkout["spec"] == "https://ucp.dev/2026-08-25/specification/shopping/checkout"
@@ -83,6 +84,7 @@ async def test_business_profile_matches_the_official_schema():
 
 
 async def test_every_response_carries_the_ucp_envelope_and_matches_official_models():
+    """The envelope lists only the capability the operation belongs to."""
     async with httpx2.AsyncClient(
         transport=httpx2.ASGITransport(app=_dev_app()), base_url=BASE
     ) as http:
@@ -107,7 +109,6 @@ async def test_every_response_carries_the_ucp_envelope_and_matches_official_mode
     ctx = RequestContext("https://agent.example")
     assert bare.response_ucp("dev.ucp.shopping.checkout", ctx)["payment_handlers"] == {}
     assert completed.json()["status"] == "completed"
-    # The envelope lists only the capability the operation belongs to.
     assert set(search.json()["ucp"]["capabilities"]) == {"dev.ucp.shopping.catalog"}
     assert set(created.json()["ucp"]["capabilities"]) == {"dev.ucp.shopping.checkout"}
     assert all(body.json()["ucp"]["version"] == "2026-08-25" for body in (search, cart, created))
@@ -187,6 +188,11 @@ def _profile(capabilities: dict, **extra: Any) -> dict:
 
 
 def test_parsing_rejects_spoofed_entities_and_legacy_key_fields():
+    """Checks, in order:
+
+    - No schema: tolerated.
+    - 2026-08-25 publishes keys only under root keys[].
+    """
     policy = AllowlistHostPolicy(["shop.example"])
     key = FakeAgentIdentity.create().key.public_jwk()
     doc = _profile(
@@ -197,7 +203,7 @@ def test_parsing_rejects_spoofed_entities_and_legacy_key_fields():
             "dev.ucp.shopping.cart": [
                 {"version": "2026-08-25", "schema": "https://evil.example/cart.json"}
             ],
-            "dev.ucp.shopping.catalog": [{"version": "2026-08-25"}],  # no schema: tolerated
+            "dev.ucp.shopping.catalog": [{"version": "2026-08-25"}],
         },
         payment_handlers={
             "com.example.pay": [
@@ -212,7 +218,7 @@ def test_parsing_rejects_spoofed_entities_and_legacy_key_fields():
     merchant = parse_merchant_profile(doc, merchant_host="shop.example", policy=policy)
     assert set(merchant.capabilities) == {"dev.ucp.shopping.checkout", "dev.ucp.shopping.catalog"}
     assert [h.id for h in merchant.payment_handlers] == ["ok"]
-    assert merchant.signing_keys == ()  # 2026-08-25 publishes keys only under root keys[]
+    assert merchant.signing_keys == ()
 
     legacy = parse_merchant_profile(
         _profile({}, version="2026-04-08", signing_keys=[key]),

@@ -257,6 +257,11 @@ class MerchantSession:
         idempotency_key: str | None = None,
         require_capability: str | None = None,
     ) -> UCPResponse[T]:
+        """Invoke `operation`, verify the response with every extension, and parse it.
+
+        If an extension reports `key_not_found`, the merchant profile is refreshed once (key
+        rotation, BUG-07) and verification is retried.
+        """
         if require_capability is not None and not self.supports(require_capability):
             raise UCPError(f"{self.host} did not negotiate {require_capability}")
         raw = await self._client._invoke(
@@ -268,7 +273,7 @@ class MerchantSession:
             except UCPError as exc:
                 if exc.reason != "key_not_found":
                     raise
-                await self.refresh()  # BUG-07: one refresh of /.well-known/ucp on rotation
+                await self.refresh()
                 ext.verify_response(operation, raw, self.profile.signing_keys)
         return UCPResponse(
             data=parse(self.host, raw),
@@ -282,8 +287,6 @@ class MerchantSession:
         """Invoke a raw UCP operation and return the merchant's JSON (extensions still verify)."""
         response = await self._run(operation, payload, _document, idempotency_key=idempotency_key)
         return response.data
-
-    # -- Catalog ------------------------------------------------------------------------------
 
     async def search_catalog(
         self,
@@ -342,8 +345,6 @@ class MerchantSession:
             catalog["filters"] = filters
         return await self._run("lookup_catalog", {"catalog": catalog}, _catalog_list)
 
-    # -- Cart ---------------------------------------------------------------------------------
-
     async def create_cart(
         self, *, line_items: list[dict[str, Any]], idempotency_key: str | None = None
     ) -> UCPResponse[Cart]:
@@ -375,8 +376,6 @@ class MerchantSession:
         return await self._run(
             "cancel_cart", {"id": cart_id}, _cart, idempotency_key=idempotency_key
         )
-
-    # -- Checkout -----------------------------------------------------------------------------
 
     async def create_checkout(
         self,
@@ -515,8 +514,6 @@ class MerchantSession:
         if ext and plan:
             await ext.payment_settled(plan, result=result.data, error=None)
         return result
-
-    # -- Order, Location, Ask -----------------------------------------------------------------
 
     async def get_order(self, order_id: str) -> UCPResponse[Order]:
         """Fetch an order."""

@@ -24,25 +24,31 @@ async def _complete(shop, cid: str) -> dict[str, Any]:
 
 
 async def test_timeout_stays_pending_then_reconciles_to_completed() -> None:
+    """Checks, in order:
+
+    - A checkout in `complete_in_progress` cannot be updated.
+    - BUG-08: retrying the completion reconciles the recorded attempt instead of deadlocking, and
+      charges nothing new.
+    - Reconciling an already completed checkout returns the same result (idempotent).
+    """
     shop = create_fake_shop(payment_mode="timeout")
     created = await _create(shop)
     pending = await _complete(shop, created["id"])
     assert pending["status"] == "complete_in_progress"
-    with pytest.raises(UCPError):  # in-progress checkouts are immutable
+    with pytest.raises(UCPError):
         await shop.handle_operation(
             "update_checkout", {"id": created["id"], "checkout": {"buyer": {}}}, CTX
         )
-    # BUG-08: retrying the completion reconciles the recorded attempt instead of deadlocking,
-    # and charges nothing new.
     assert isinstance(shop.payment, FakePaymentPort)
     attempts = dict(shop.payment._records)
     completed = await _complete(shop, created["id"])
     assert completed["status"] == "completed" and completed["order"]["id"]
     assert shop.payment._records == attempts
-    assert await shop.reconcile_checkout(created["id"]) == completed  # idempotent
+    assert await shop.reconcile_checkout(created["id"]) == completed
 
 
 async def test_pending_provider_and_reconcile_outcomes() -> None:
+    """Re-priced for another instrument."""
     shop = create_fake_shop(payment_mode="pending")
     created = await _create(shop)
     assert (await _complete(shop, created["id"]))["status"] == "complete_in_progress"
@@ -52,7 +58,7 @@ async def test_pending_provider_and_reconcile_outcomes() -> None:
     record = await shop.checkout.load(created["id"], CTX)
     shop.payment._records[record.payment_key or ""] = {"status": "declined"}
     reoffered = await shop.reconcile_checkout(created["id"])
-    assert reoffered["status"] == "ready_for_complete"  # re-priced for another instrument
+    assert reoffered["status"] == "ready_for_complete"
     assert reoffered["version"] > record.snapshot["version"]
     assert (await shop.checkout.load(created["id"], CTX)).payment_key is None
 
@@ -65,6 +71,8 @@ async def test_pending_provider_and_reconcile_outcomes() -> None:
 
 @pytest.mark.parametrize("mode", ["fail", "declined-result"])
 async def test_declines_roll_back_to_incomplete(mode: str) -> None:
+    """BUG-08: rolled back and re-offered, so the buyer can retry without an extra update."""
+
     class DeclinedResult(FakePaymentPort):
         async def authorize(self, checkout, instrument, key):
             return {"key": key, "status": "declined"}
@@ -76,7 +84,6 @@ async def test_declines_roll_back_to_incomplete(mode: str) -> None:
         await _complete(shop, created["id"])
     assert err.value.http_status == 402
     current = await shop.handle_operation("get_checkout", {"id": created["id"]}, CTX)
-    # BUG-08: rolled back and re-offered, so the buyer can retry without an extra update.
     assert current["status"] == "ready_for_complete"
     assert current["version"] > created["version"]
     with pytest.raises(UCPError) as again:

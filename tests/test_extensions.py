@@ -76,7 +76,8 @@ class LockExtension:
     async def seal(
         self, snapshot: dict[str, Any], *, signer: Signer, ctx: RequestContext
     ) -> tuple[dict[str, Any], str]:
-        assert self._field not in snapshot  # the server strips extension fields before sealing
+        """The server strips extension fields before sealing."""
+        assert self._field not in snapshot
         token = f"tok-{snapshot['id']}-{snapshot['version']}"
         return {"token": token}, f"seal:{token}"
 
@@ -119,6 +120,14 @@ def test_toy_extension_satisfies_the_protocol() -> None:
 
 
 async def test_extension_is_advertised_and_seals_every_offer() -> None:
+    """Checks, in order:
+
+    - Caller did not negotiate the lock.
+    - The lock persists even when a later request does not negotiate it.
+    - The extension's wire field is server-owned outside completion.
+    - Stale token (from version 1) and missing token are rejected before any state change, each
+      carrying the extension's attestation in the error details.
+    """
     ext = LockExtension()
     shop = create_fake_shop(extensions=[ext])
     caps = shop.advertised_capabilities()
@@ -136,26 +145,23 @@ async def test_extension_is_advertised_and_seals_every_offer() -> None:
     assert shop.extension_fields() == frozenset({"lock"})
 
     plain = await shop.handle_operation("create_checkout", CREATE, CTX)
-    assert "lock" not in plain  # caller did not negotiate the lock
+    assert "lock" not in plain
 
     created = await shop.handle_operation("create_checkout", CREATE, LOCK_CTX)
     assert created["lock"] == {"token": f"tok-{created['id']}-1"}
     updated = await shop.handle_operation(
         "update_checkout",
         {"id": created["id"], "checkout": {"line_items": CREATE["checkout"]["line_items"]}},
-        CTX,  # the lock persists even when a later request does not negotiate it
+        CTX,
     )
     assert updated["lock"] == {"token": f"tok-{created['id']}-2"}
 
-    # The extension's wire field is server-owned outside completion.
     with pytest.raises(UCPError) as err:
         await shop.handle_operation(
             "update_checkout", {"id": created["id"], "checkout": {"lock": {"token": "x"}}}, CTX
         )
     assert err.value.reason == "invalid_request"
 
-    # Stale token (from version 1) and missing token are rejected before any state change,
-    # each carrying the extension's attestation in the error details.
     for patch in [{"lock": {"token": created["lock"]["token"]}}, {}]:
         with pytest.raises(UCPError, match="Lock token required") as rejected:
             await shop.handle_operation(
@@ -180,6 +186,9 @@ async def test_extension_is_advertised_and_seals_every_offer() -> None:
 
 
 async def test_locked_checkout_fails_closed_without_its_extension() -> None:
+    """Without the extension its wire field is an unknown extension field: it passes request
+    validation, but the security lock still refuses to complete (PROTO-05, fail closed).
+    """
     first = create_fake_shop(extensions=[LockExtension(always=True)])
     created = await first.handle_operation("create_checkout", CREATE, CTX)
     restarted = Shop(checkout=first.checkout, payment=first.payment, keys=first.keys)
@@ -188,8 +197,6 @@ async def test_locked_checkout_fails_closed_without_its_extension() -> None:
             "complete_checkout", {"id": created["id"], "checkout": {"payment": fake_payment()}}, CTX
         )
     assert err.value.http_status == 503 and err.value.reason == "extension_unavailable"
-    # Without the extension its wire field is an unknown extension field: it passes request
-    # validation, but the security lock still refuses to complete (PROTO-05, fail closed).
     with pytest.raises(UCPError) as err:
         await restarted.handle_operation(
             "complete_checkout",
@@ -214,6 +221,7 @@ async def test_only_one_extension_may_gate_completion() -> None:
 
 
 def test_extension_registration_is_validated() -> None:
+    """An extension whose parent capability is not served is not advertised."""
     with pytest.raises(ValueError, match="unique"):
         Shop(keys=KeyRing(LocalSigner.generate(kid="k")), extensions=[LockExtension()] * 2)
     with pytest.raises(ValueError, match="unique"):
@@ -223,7 +231,6 @@ def test_extension_registration_is_validated() -> None:
         )
     with pytest.raises(ValueError, match="needs a signer"):
         Shop(extensions=[LockExtension()])
-    # An extension whose parent capability is not served is not advertised.
     catalog_only = Shop(
         catalog=FakeCatalogPort(),
         keys=KeyRing(LocalSigner.generate(kid="k")),
@@ -233,18 +240,22 @@ def test_extension_registration_is_validated() -> None:
 
 
 def test_extension_fields_in_patch_validation_and_tool_schemas() -> None:
+    """Checks, in order:
+
+    - A registered extension's field is server-owned outside completion.
+    - Unregistered: open.
+    """
     fields = frozenset({"lock"})
     body = {"checkout": {"payment": fake_payment(), "lock": {"token": "t"}}}
     assert validate_patch("complete_checkout", body, extension_fields=fields) == {
         "payment": fake_payment(),
         "lock": {"token": "t"},
     }
-    # A registered extension's field is server-owned outside completion.
     with pytest.raises(UCPError, match="server-owned"):
         validate_patch(
             "update_checkout", {"checkout": {"lock": {"token": "t"}}}, extension_fields=fields
         )
-    assert validate_patch("complete_checkout", body) == body["checkout"]  # unregistered: open
+    assert validate_patch("complete_checkout", body) == body["checkout"]
     for bad in [{"checkout": {"lock": "not-an-object"}}]:
         with pytest.raises(UCPError) as err:
             validate_patch(
@@ -280,8 +291,6 @@ async def test_create_fake_shop_accepts_custom_ports() -> None:
 def test_context_and_session_capability_checks() -> None:
     assert LOCK_CTX.supports(LOCK) and not CTX.supports(LOCK)
 
-
-# ---------------------------------------------------------------- client side
 
 PROFILE = {
     "ucp": {
@@ -360,6 +369,7 @@ def _handler(hits: dict[str, int], bodies: list[dict]):
 
 
 async def test_client_extension_verifies_responses_and_refreshes_keys_once() -> None:
+    """One forced refresh after key_not_found."""
     hits: dict[str, int] = {}
     bodies: list[dict] = []
     ext = RecordingExtension(["key_not_found", None])
@@ -384,7 +394,7 @@ async def test_client_extension_verifies_responses_and_refreshes_keys_once() -> 
         assert done.data.id == "chk-1"
         assert bodies[-1] == {"payment": fake_payment("p"), "lock": {"token": "tok"}}
         assert ext.calls == [("complete_checkout", 0), ("complete_checkout", 0)]
-        assert hits["profile"] == 2  # one forced refresh after key_not_found
+        assert hits["profile"] == 2
 
         ext.failures = ["signature_invalid"]
         with pytest.raises(UCPError, match="extension rejected"):
@@ -392,6 +402,11 @@ async def test_client_extension_verifies_responses_and_refreshes_keys_once() -> 
 
 
 async def test_client_requires_negotiated_capability() -> None:
+    """Checks, in order:
+
+    - Advertised by the merchant .
+    - ... agent lacks it.
+    """
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(_handler({}, []))) as http:
         client = UCPClient(
             agent_profile_url="https://agent.example/.well-known/ucp",
@@ -404,12 +419,12 @@ async def test_client_requires_negotiated_capability() -> None:
                 "chk-1", payment=fake_payment(), require_capability=LOCK
             )
         profile = await client.profile("shop.example")
-        assert profile.supports(LOCK)  # advertised by the merchant ...
-        assert not (await client.connect("shop.example")).supports(LOCK)  # ... agent lacks it
+        assert profile.supports(LOCK)
+        assert not (await client.connect("shop.example")).supports(LOCK)
 
 
 async def test_completion_requires_the_persisted_seal() -> None:
-    # Extensions verify against the private seal on the record, never the client-visible block.
+    """Extensions verify against the private seal on the record, never the client-visible block."""
     ext = LockExtension(always=True)
     shop = create_fake_shop(extensions=[ext])
     created = await shop.handle_operation("create_checkout", CREATE, CTX)
@@ -431,6 +446,11 @@ async def test_completion_requires_the_persisted_seal() -> None:
 
 
 async def test_attestation_crosses_the_rest_wire_and_skips_pending_payments() -> None:
+    """Checks, in order:
+
+    - The extension block rides beside `messages` in the error body and back into UCPError.
+    - A pending authorization is not an outcome yet: nothing is attested.
+    """
     from ucp.server import RequestPipeline
     from ucp.testing import FakeAgentIdentity, StaticProfileFetcher
     from ucp.transports import rest
@@ -449,11 +469,9 @@ async def test_attestation_crosses_the_rest_wire_and_skips_pending_payments() ->
             await (await client.connect("shop.example")).call_tool(
                 "complete_checkout", {"id": created["id"], "checkout": {}}
             )
-    # The extension block rides beside `messages` in the error body and back into UCPError.
     assert rejected.value.http_status == 400
     assert rejected.value.details == {"lock": {"receipt": "rejected:mandate_required"}}
 
-    # A pending authorization is not an outcome yet: nothing is attested.
     pending = create_fake_shop(payment_mode="pending", extensions=[LockExtension(always=True)])
     offer = await pending.handle_operation("create_checkout", CREATE, CTX)
     result = await pending.handle_operation(

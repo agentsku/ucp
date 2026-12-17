@@ -49,6 +49,7 @@ def test_parse_jwk_set_validates_once() -> None:
 
 
 async def test_pipeline_rejects_replayed_request_signatures() -> None:
+    """Re-signing the same request (a fresh nonce) is accepted."""
     agent = FakeAgentIdentity.create()
     shop = create_fake_shop()
     pipeline = RequestPipeline(
@@ -72,7 +73,6 @@ async def test_pipeline_rejects_replayed_request_signatures() -> None:
         await pipeline.handle(request)
     assert replay.value.http_status == 401 and replay.value.reason == "signature_replayed"
 
-    # Re-signing the same request (a fresh nonce) is accepted.
     headers |= await sign_request(
         method="POST", url=URL, headers=headers, body=body, signer=agent.key
     )

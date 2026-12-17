@@ -18,8 +18,13 @@ CTX = RequestContext("https://agent.example")
 
 
 def test_launch_url_round_trips_through_the_business_parser():
+    """Checks, in order:
+
+    - Stale ec_ params are replaced, others kept.
+    - Only offered delegations are accepted; the checkout keeps its own UI for the rest.
+    """
     url = embedded.launch_url(
-        CONTINUE + "&ec_version=1999-01-01",  # stale ec_ params are replaced, others kept
+        CONTINUE + "&ec_version=1999-01-01",
         version="2026-08-25",
         delegate=["payment.credential", "window.open"],
         auth="tok",
@@ -28,7 +33,6 @@ def test_launch_url_round_trips_through_the_business_parser():
     query = parse_qs(urlsplit(url).query)
     assert query["lang"] == ["en"] and query["ec_version"] == ["2026-08-25"]
     launch = embedded.parse_launch(url, version="2026-08-25", offered=["payment.credential"])
-    # Only offered delegations are accepted; the checkout keeps its own UI for the rest.
     assert launch == embedded.EmbeddedLaunch(
         version="2026-08-25", delegations=("payment.credential",), auth="tok", color_scheme="dark"
     )
@@ -83,6 +87,11 @@ def test_frame_ancestors():
 
 
 def test_envelopes_follow_request_and_notification_rules():
+    """Checks, in order:
+
+    - A notification carrying an id.
+    - A request without one.
+    """
     ready = embedded.request("ec.ready", {"delegate": []}, message_id="1")
     TypeAdapter(official.EmbeddedMessageRequest).validate_python(ready)
     assert embedded.check_message(ready) == ready
@@ -95,8 +104,8 @@ def test_envelopes_follow_request_and_notification_rules():
     with pytest.raises(ValueError, match="needs an id"):
         embedded.notification("ec.window.open_request", {})
     for bad in [
-        {**started, "id": 4},  # a notification carrying an id
-        {k: v for k, v in ready.items() if k != "id"},  # a request without one
+        {**started, "id": 4},
+        {k: v for k, v in ready.items() if k != "id"},
         {**ready, "id": True},
         {**ready, "jsonrpc": "1.0"},
         {**ready, "method": "tools/call"},

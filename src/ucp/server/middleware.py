@@ -155,9 +155,6 @@ def extract_agent_profile_url(
     return declared
 
 
-# -- Gates, outermost first ---------------------------------------------------------------------
-
-
 def audit(store: AuditStore, clock: Clock) -> Middleware:
     """Record one `AuditEntry` per request, whatever the outcome; audit failures never leak."""
 
@@ -235,10 +232,13 @@ def identify_caller(*, required: bool) -> Middleware:
 
 
 def rate_limit(limiter: RateLimiter) -> Middleware:
-    """Per-caller request budget (attached only when a `RateLimiter` is configured)."""
+    """Per-caller request budget (attached only when a `RateLimiter` is configured).
+
+    The budget is keyed by the caller's profile host (SEC-02), so rotating profile paths cannot
+    mint fresh buckets.
+    """
 
     async def middleware(call: Call, nxt: Handler) -> PipelineResponse:
-        # SEC-02: budget per caller *host*, so rotating profile paths cannot mint fresh buckets.
         host = urlsplit(call.profile_url).hostname if call.profile_url else None
         if not await limiter.allow(host or call.caller):
             raise RateLimitError()
@@ -489,7 +489,11 @@ def idempotency(
 
 
 def dispatch(shop: Shop) -> Handler:
-    """The innermost handler: run the operation on the `Shop`."""
+    """The innermost handler: run the operation on the `Shop`.
+
+    Checkout responses already carry their `ucp` envelope (built before sealing); every other
+    operation gets it here.
+    """
 
     async def handler(call: Call) -> PipelineResponse:
         operation = call.request.operation
@@ -498,7 +502,7 @@ def dispatch(shop: Shop) -> Handler:
             {k: v for k, v in call.request.payload.items() if k != "meta"},
             call.ctx,
         )
-        if not operation.endswith("_checkout"):  # checkouts get theirs before sealing
+        if not operation.endswith("_checkout"):
             root = OPERATION_CAPABILITIES[operation]
             body = {**body, "ucp": shop.response_ucp(root, call.ctx, body.get("ucp"))}
         return PipelineResponse(status_code=200, body=body, headers={"X-Trace-Id": call.trace_id})

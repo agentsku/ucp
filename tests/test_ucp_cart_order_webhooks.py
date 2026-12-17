@@ -153,6 +153,12 @@ async def test_cart_and_order_lifecycle_over_rest() -> None:
 
 
 async def test_order_webhook_rfc9421_signing_and_verification() -> None:
+    """Checks, in order:
+
+    - Tampering with Webhook-Timestamp breaks the signature.
+    - Signature omitting webhook-timestamp fails coverage check.
+    - Envelope form and Webhook-Id fallback for event_id.
+    """
     merchant_key = LocalSigner.generate(kid="merchant-wh-1")
     rogue_key = LocalSigner.generate(kid="merchant-wh-1")
     policy = AllowlistHostPolicy(["shop.example"])
@@ -190,12 +196,10 @@ async def test_order_webhook_rfc9421_signing_and_verification() -> None:
     assert event.order.id == "ord-1"
     assert event.order.fulfillment_events[0].carrier == "UPS"
 
-    # Tampering with Webhook-Timestamp breaks the signature
     with pytest.raises(SignatureError) as exc_info:
         verify({**headers, "Webhook-Timestamp": "1800000005"})
     assert exc_info.value.reason == "signature_invalid"
 
-    # Signature omitting webhook-timestamp fails coverage check
     partial_headers = {
         "Content-Type": "application/json",
         "Webhook-Id": "wh-1",
@@ -214,7 +218,6 @@ async def test_order_webhook_rfc9421_signing_and_verification() -> None:
         verify(partial_headers)
     assert exc_info.value.reason == "coverage_insufficient"
 
-    # Envelope form and Webhook-Id fallback for event_id.
     env_body = json.dumps({"order": {**_spec_order(), "id": "ord-2"}}).encode()
     env_headers = await sign_order_webhook(
         url=WEBHOOK_URL,

@@ -123,6 +123,12 @@ async def _status(app, *, client: str, headers: dict[str, str], scheme: str = "h
 
 
 async def test_forwarded_host_is_honored_only_from_trusted_proxies():
+    """Checks, in order:
+
+    - Same headers from anyone else are ignored, so the internal Host is refused.
+    - A trusted proxy cannot redirect the app to another origin, nor send a hop chain.
+    - Direct, untrusted requests to the public authority keep working; port 443 is the default.
+    """
     app = rest.create_app(
         create_fake_shop(),
         public_base_url="https://shop.example",
@@ -131,14 +137,11 @@ async def test_forwarded_host_is_honored_only_from_trusted_proxies():
     behind = {"host": "app:8000", "x-forwarded-host": "shop.example", "x-forwarded-proto": "https"}
     assert await _status(app, client="10.1.2.3", headers=behind) == 200
     assert await _status(app, client="::1", headers=behind) == 200
-    # Same headers from anyone else are ignored, so the internal Host is refused.
     assert await _status(app, client="203.0.113.9", headers=behind) == 400
     assert await _status(app, client="not-an-ip", headers=behind) == 400
-    # A trusted proxy cannot redirect the app to another origin, nor send a hop chain.
     assert await _status(app, client="10.1.2.3", headers={**behind, "x-forwarded-host": "evil.example"}) == 400  # fmt: skip
     assert await _status(app, client="10.1.2.3", headers={**behind, "x-forwarded-host": "a, shop.example"}) == 400  # fmt: skip
     assert await _status(app, client="10.1.2.3", headers={**behind, "x-forwarded-proto": "gopher"}) == 400  # fmt: skip
-    # Direct, untrusted requests to the public authority keep working; port 443 is the default.
     assert await _status(app, client="203.0.113.9", headers={"host": "shop.example:443"}, scheme="https") == 200  # fmt: skip
     with pytest.raises(ValueError, match="trusted_proxies"):
         rest.create_app(create_fake_shop(), trusted_proxies=["proxy.internal"])

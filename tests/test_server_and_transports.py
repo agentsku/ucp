@@ -95,6 +95,20 @@ async def test_end_to_end_mcp_and_rest_server_with_ucp_client() -> None:
 
 
 async def test_pipeline_limits_auth_idempotency_audit_and_kill_switch() -> None:
+    """Checks, in order:
+
+    - Replay exact same key + body returns stored response.
+    - Same key, different body -> 409 Conflict.
+    - Kill switch disables complete_checkout without taking catalog offline.
+    - Direct pipeline security checks: body limit, missing identity, bad signature, fail-closed
+      store, rate limit.
+    - Fail-closed idempotency store unavailability.
+    - Rate limit exceeded on a tight limiter.
+    - Missing idempotency key when required -> 400.
+    - In-progress idempotency conflict -> 409.
+    - Missing caller signing keys when signature required -> SignatureError.
+    - Missing id on get_checkout -> 400.
+    """
     agent = FakeAgentIdentity.create()
     fetcher = StaticProfileFetcher({agent.profile_url: agent.profile_document()})
     clk = FakeClock(datetime.now(UTC).timestamp())
@@ -129,14 +143,12 @@ async def test_pipeline_limits_auth_idempotency_audit_and_kill_switch() -> None:
             line_items=[{"item": {"id": "sku-sneakers-42"}, "quantity": 1}],
             idempotency_key="idem-1",
         )
-        # Replay exact same key + body returns stored response
         c2 = await discovered.create_checkout(
             line_items=[{"item": {"id": "sku-sneakers-42"}, "quantity": 1}],
             idempotency_key="idem-1",
         )
         assert c1.data.id == c2.data.id
 
-        # Same key, different body -> 409 Conflict
         with pytest.raises(UCPError) as exc_info:
             await discovered.create_checkout(
                 line_items=[{"item": {"id": "sku-sneakers-42"}, "quantity": 2}],
@@ -144,7 +156,6 @@ async def test_pipeline_limits_auth_idempotency_audit_and_kill_switch() -> None:
             )
         assert exc_info.value.code == 409
 
-        # Kill switch disables complete_checkout without taking catalog offline
         shop.complete_checkout_enabled = False
         with pytest.raises(UCPError) as exc_info:
             await discovered.complete_checkout(
@@ -155,7 +166,6 @@ async def test_pipeline_limits_auth_idempotency_audit_and_kill_switch() -> None:
 
     assert len(audit.entries) >= 4
 
-    # Direct pipeline security checks: body limit, missing identity, bad signature, fail-closed store, rate limit
     with pytest.raises(PayloadTooLargeError):
         await pipe.handle(
             PipelineRequest(
@@ -190,7 +200,6 @@ async def test_pipeline_limits_auth_idempotency_audit_and_kill_switch() -> None:
             )
         )
 
-    # Fail-closed idempotency store unavailability
     idem.fail_closed_test = True
     no_sig_pipe = RequestPipeline(
         shop, config=PipelineConfig(require_signature=False), idempotency=idem
@@ -208,7 +217,6 @@ async def test_pipeline_limits_auth_idempotency_audit_and_kill_switch() -> None:
             )
         )
 
-    # Rate limit exceeded on a tight limiter
     tight_limiter = SlidingWindowRateLimiter(max_requests=1, window_seconds=60.0, clock=clk)
     rate_pipe = RequestPipeline(
         shop, config=PipelineConfig(require_signature=False), rate_limiter=tight_limiter, clock=clk
@@ -237,7 +245,6 @@ async def test_pipeline_limits_auth_idempotency_audit_and_kill_switch() -> None:
     clk.advance(61.0)
     assert await tight_limiter.allow(agent.profile_url) is True
 
-    # Missing idempotency key when required -> 400
     idem_req_pipe = RequestPipeline(
         shop,
         config=PipelineConfig(require_signature=False, require_idempotency_key=True),
@@ -255,7 +262,6 @@ async def test_pipeline_limits_auth_idempotency_audit_and_kill_switch() -> None:
             )
         )
 
-    # In-progress idempotency conflict -> 409
     shared_idem = FakeIdempotencyStore(clock=clk)
     from ucp.core import sha256_bytes
 
@@ -282,7 +288,6 @@ async def test_pipeline_limits_auth_idempotency_audit_and_kill_switch() -> None:
             )
         )
 
-    # Missing caller signing keys when signature required -> SignatureError
     no_keys_fetcher = StaticProfileFetcher({agent.profile_url: {"keys": []}})
     sig_pipe = RequestPipeline(
         shop, config=PipelineConfig(require_signature=True), profile_fetcher=no_keys_fetcher
@@ -299,7 +304,6 @@ async def test_pipeline_limits_auth_idempotency_audit_and_kill_switch() -> None:
             )
         )
 
-    # Missing id on get_checkout -> 400
     with pytest.raises(UCPError, match="requires 'id'"):
         await no_sig_pipe.handle(
             PipelineRequest(
@@ -314,6 +318,15 @@ async def test_pipeline_limits_auth_idempotency_audit_and_kill_switch() -> None:
 
 
 async def test_shop_ownership_price_drift_handoff_and_reconciliation() -> None:
+    """Checks, in order:
+
+    - Only catalog and checkout capabilities should be advertised (not cart/order).
+    - Cross-tenant / cross-caller access rejected.
+    - Price drift after approval rejected.
+    - Restore price; payment times out -> stays complete_in_progress, blocks updates, then
+      reconciles.
+    - Handoff flow when no PaymentPort is configured.
+    """
     catalog = FakeCatalogPort()
     checkout_port = FakeCheckoutPort(catalog)
     payment_port = FakePaymentPort(mode="timeout")
@@ -323,7 +336,6 @@ async def test_shop_ownership_price_drift_handoff_and_reconciliation() -> None:
         payment=payment_port,
         keys=KeyRing(LocalSigner.generate(kid="k-shop")),
     )
-    # Only catalog and checkout capabilities should be advertised (not cart/order)
     caps = shop.advertised_capabilities()
     assert "dev.ucp.shopping.catalog" in caps
     assert "dev.ucp.shopping.checkout" in caps
@@ -340,18 +352,15 @@ async def test_shop_ownership_price_drift_handoff_and_reconciliation() -> None:
     )
     cid = created["id"]
 
-    # Cross-tenant / cross-caller access rejected
     with pytest.raises(AuthorizationError):
         await shop.handle_operation("get_checkout", {"id": cid}, ctx_b)
 
-    # Price drift after approval rejected
     checkout_port.mutate_total_for_test(cid, 99999)
     with pytest.raises(ConflictError, match="changed"):
         await shop.handle_operation(
             "complete_checkout", {"id": cid, "checkout": {"payment": fake_payment()}}, ctx_a
         )
 
-    # Restore price; payment times out -> stays complete_in_progress, blocks updates, then reconciles
     checkout_port.mutate_total_for_test(cid, 8900)
     res = await shop.handle_operation(
         "complete_checkout", {"id": cid, "checkout": {"payment": fake_payment()}}, ctx_a
@@ -363,7 +372,6 @@ async def test_shop_ownership_price_drift_handoff_and_reconciliation() -> None:
     reconciled = await shop.reconcile_checkout(cid, ctx_a)
     assert reconciled["status"] == "completed"
 
-    # Handoff flow when no PaymentPort is configured
     handoff_shop = create_fake_shop(with_payment=False, handoff_base_url="https://shop.example/pay")
     esc = await handoff_shop.handle_operation(
         "create_checkout",
@@ -426,7 +434,15 @@ async def test_outbox_webhook_signing_and_dispatch() -> None:
 
 
 async def test_shop_edge_cases_and_transport_errors() -> None:
-    # Unconfigured ports raise unsupported
+    """Checks, in order:
+
+    - Unconfigured ports raise unsupported.
+    - CAS version conflict, update, cancel, pending/fail payments, reconciliation.
+    - Pending payment keeps complete_in_progress.
+    - Failed payment in reconciliation transitions to incomplete.
+    - BUG-08: the declined attempt rolls back and is re-offered for another instrument.
+    - MCP & REST error responses over ASGI.
+    """
     empty_shop = Shop()
     ctx = RequestContext(caller_profile_url="https://agent.example")
     for op, payload in (
@@ -448,7 +464,6 @@ async def test_shop_edge_cases_and_transport_errors() -> None:
         with pytest.raises(UCPError):
             await empty_shop.handle_operation(op, payload, ctx)
 
-    # CAS version conflict, update, cancel, pending/fail payments, reconciliation
     cat = FakeCatalogPort()
     chk_port = FakeCheckoutPort(cat)
     pay_port = FakePaymentPort(mode="pending")
@@ -480,7 +495,6 @@ async def test_shop_edge_cases_and_transport_errors() -> None:
             "update_checkout", {"id": cid, "checkout": {"version": 999}}, ctx
         )
 
-    # Pending payment keeps complete_in_progress
     pending = await shop.handle_operation(
         "complete_checkout", {"id": cid, "checkout": {"payment": fake_payment("t")}}, ctx
     )
@@ -488,16 +502,13 @@ async def test_shop_edge_cases_and_transport_errors() -> None:
     still_pending = await shop.reconcile_checkout(cid, ctx)
     assert still_pending["status"] == "complete_in_progress"
 
-    # Failed payment in reconciliation transitions to incomplete
     pay_port._records[str((await chk_port.load(cid, ctx)).payment_key)] = {"status": "failed"}
     escalated = await shop.reconcile_checkout(cid, ctx)
-    # BUG-08: the declined attempt rolls back and is re-offered for another instrument.
     assert escalated["status"] == "ready_for_complete"
 
     canceled = await shop.handle_operation("cancel_checkout", {"id": cid}, ctx)
     assert canceled["status"] == "canceled"
 
-    # MCP & REST error responses over ASGI
     agent = FakeAgentIdentity.create()
     pipeline = RequestPipeline(
         shop,

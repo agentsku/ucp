@@ -104,6 +104,7 @@ def _merchant_profile_json(*, transport: str = "mcp", with_extension: bool = Tru
 
 
 async def test_negotiate_search_lookup_and_checkout_over_mcp() -> None:
+    """Agent did not declare it."""
     calls: list[str] = []
     arguments: dict[str, list[dict]] = {}
 
@@ -151,7 +152,7 @@ async def test_negotiate_search_lookup_and_checkout_over_mcp() -> None:
             agent_profile_url=agent.profile_url, policy=policy, agent=agent, http=http
         )
         session = (await client.connect("shop.example")).negotiated
-        assert session.supports(DISCOUNT) is False  # agent did not declare it
+        assert session.supports(DISCOUNT) is False
         assert session.supports("dev.ucp.shopping.checkout") is True
         await client.profile("shop.example")
         await client.profile("shop.example", force_refresh=True)

@@ -226,6 +226,7 @@ class FakeCheckoutPort:
     async def price(
         self, data: dict[str, Any], ctx: RequestContext, previous: dict[str, Any] | None = None
     ) -> dict[str, Any]:
+        """Price `data` over `previous` against the fake catalog."""
         merged = {**(previous or {}), **data}
         lines = merged.get("line_items") or []
         snapshot = _build_session_snapshot(
@@ -238,12 +239,14 @@ class FakeCheckoutPort:
         return {**snapshot, **{k: merged[k] for k in ("buyer", "fulfillment") if k in merged}}
 
     async def load(self, checkout_id: str, ctx: RequestContext | None) -> CheckoutRecord:
+        """Load a record owned by `ctx.principal` (any owner when `ctx` is None)."""
         record = self._sessions.get(checkout_id)
         if not record or (ctx and record.owner.principal != ctx.principal):
             raise AuthorizationError("Checkout access denied")
         return deepcopy(record)
 
     async def save(self, record: CheckoutRecord, *, expected_version: int | None) -> None:
+        """Insert or compare-and-swap a record by owner and version."""
         cid = record.snapshot["id"]
         old = self._sessions.get(cid)
         if (old is None and expected_version is not None) or (
@@ -258,6 +261,8 @@ class FakeCheckoutPort:
 
 
 class FakeOrderPort:
+    """In-memory `OrderPort` scoping every order to the principal that placed it."""
+
     def __init__(
         self,
         orders: dict[str, dict[str, Any]] | None = None,
@@ -271,12 +276,15 @@ class FakeOrderPort:
         }
 
     def permalink(self, order_id: str, ctx: RequestContext) -> str:
+        """The demo shop URL of an order."""
         return f"https://shop.example/orders/{order_id}"
 
     async def put(self, order: dict[str, Any], ctx: RequestContext) -> None:
+        """Store an order once per principal (later writes are ignored)."""
         self._orders.setdefault((ctx.principal, order["id"]), deepcopy(order))
 
     async def get(self, order_id: str, ctx: RequestContext) -> dict[str, Any]:
+        """Fetch an order owned by `ctx.principal`, else raise 404."""
         order = self._orders.get((ctx.principal, order_id))
         if order is None:
             raise UCPError("Order not found", code=404, reason="not_found")

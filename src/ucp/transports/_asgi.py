@@ -48,11 +48,16 @@ def _from_trusted_proxy(scope: Scope, trusted: tuple[_Network, ...]) -> bool:
 
 
 def _forwarded(headers: Mapping[str, str], name: str) -> str | None:
+    """Read one forwarded header from a trusted proxy.
+
+    Only a single trusted hop is supported: a comma-separated list means the chain is ambiguous and
+    is rejected.
+    """
     value = headers.get(name)
     if value is None:
         return None
     value = value.strip()
-    if not value or "," in value:  # one trusted hop only: a list means the chain is ambiguous
+    if not value or "," in value:
         raise UCPError(f"Ambiguous {name}", code=400, reason="invalid_request")
     return value
 
@@ -84,10 +89,12 @@ def decode_asgi_headers(scope: Mapping[str, Any]) -> dict[str, str]:
 
 
 def ucp_error_payload(exc: UCPError) -> dict[str, Any]:
-    """Format a `UCPError` as a UCP `messages` error envelope (plus extension `details`)."""
+    """Format a `UCPError` as a UCP `messages` error envelope (plus extension `details`).
+
+    Every response carries `ucp` (PROTO-01); errors say so with `status: "error"`.
+    """
     return {
         **exc.details,
-        # PROTO-01: every response carries `ucp`; errors say so in `status`.
         "ucp": {"version": DEFAULT_UCP_VERSION, "status": "error"},
         "messages": [
             {
@@ -217,6 +224,11 @@ async def _handle_lifespan(receive: Receive, send: Send) -> None:
 async def _handle_rest_invoke(
     pipe: RequestPipeline, scope: Scope, receive: Receive, send: Send
 ) -> None:
+    """Run one REST operation through the pipeline.
+
+    The decoded object ID must pass the same `safe_path_segment` rules as on the client, and
+    resource creation answers `201 Created`.
+    """
     from ucp.server.pipeline import PipelineRequest
 
     raw = await read_asgi_body(receive, max_bytes=pipe.config.max_body_bytes)
@@ -232,7 +244,7 @@ async def _handle_rest_invoke(
     if "id" in path_params:
         try:
             object_id = unquote(path_params["id"], errors="strict")
-            safe_path_segment(object_id)  # the decoded ID obeys the same rules as on the client
+            safe_path_segment(object_id)
         except (UnicodeError, ValueError) as exc:
             raise UCPError("Malformed object ID", code=400, reason="invalid_request") from exc
         payload["id"] = object_id
@@ -254,7 +266,6 @@ async def _handle_rest_invoke(
     await send_json_response(
         send,
         result.body,
-        # The REST binding answers resource creation with 201 Created.
         status=201
         if operation in _CREATE_OPERATIONS and not result.replayed
         else result.status_code,
