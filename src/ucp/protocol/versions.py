@@ -194,6 +194,28 @@ def parse_messages(raw: Any) -> tuple[UCPMessage, ...]:
     return tuple(out)
 
 
+def _input_ids(raw: Any) -> tuple[str, ...]:
+    """The request ids a lookup variant's `inputs` correlate it with.
+
+    Lookup variants are typed `InputCorrelation` objects only when the product validates as a
+    lookup model; a product read through the plain `Product` model keeps `inputs` as extra wire
+    data, a list of dicts. Both shapes are read, so a spec-compliant lookup response parses.
+    """
+    if not isinstance(raw, list | tuple):
+        return ()
+    ids = (ref.get("id") if isinstance(ref, dict) else getattr(ref, "id", None) for ref in raw)
+    return tuple(i for i in ids if isinstance(i, str) and i)
+
+
+def _brand(raw: dict[str, Any]) -> str:
+    """The product's `brand`, else its `vendor` (Shopify's field), when sent as a string."""
+    for key in ("brand", "vendor"):
+        value = raw.get(key)
+        if isinstance(value, str) and value.strip():
+            return _plain_text(value)
+    return ""
+
+
 def _map_ucp_variant(v: Any, *, default_currency: str, parent_handle: str) -> Variant | None:
     price = parse_wire_money(v.price, default_currency)
     if not v.id or price is None:
@@ -201,7 +223,7 @@ def _map_ucp_variant(v: Any, *, default_currency: str, parent_handle: str) -> Va
     title = _plain_text(v.title)
     avail = v.availability
     in_stock = avail.available is True if avail is not None else True
-    inputs = tuple(ref.id for ref in getattr(v, "inputs", ()) or ())
+    inputs = _input_ids(getattr(v, "inputs", None))
     return Variant(
         sku_id=v.id,
         title=title,
@@ -238,10 +260,12 @@ def parse_catalog_item(raw: dict[str, Any], *, merchant_host: str) -> CatalogIte
         item_id=p.id,
         handle=handle,
         title=_plain_text(p.title),
+        brand=_brand(raw),
         description=_plain_text(p.description),
         url=str(p.url) if p.url else None,
         image_url=_first_image(p.media),
         variants=variants,
+        metadata=dict(metadata) if isinstance(metadata := raw.get("metadata"), dict) else {},
     )
 
 

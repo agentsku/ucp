@@ -26,7 +26,12 @@ class Variant(BaseModel, frozen=True):
 
 
 class CatalogItem(BaseModel, frozen=True):
-    """A normalized product returned by UCP catalog search or lookup."""
+    """A normalized product returned by UCP catalog search or lookup.
+
+    UCP has no brand field: `brand` is the product's top-level `brand`, else its `vendor`, when
+    the business sends one as a string. `metadata` is the product's UCP `metadata` object as sent,
+    where businesses put data UCP doesn't model (shipping estimates, research, landed cost).
+    """
 
     merchant_host: str
     item_id: str
@@ -38,6 +43,7 @@ class CatalogItem(BaseModel, frozen=True):
     url: str | None = None
     image_url: str | None = None
     variants: tuple[Variant, ...] = ()
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class CheckoutLineItem(BaseModel, frozen=True):
