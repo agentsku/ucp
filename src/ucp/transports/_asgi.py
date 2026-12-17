@@ -15,6 +15,7 @@ from ucp.core.paths import safe_path_segment
 from ucp.jose import json_compact, json_strict
 from ucp.protocol.operations import ROUTES
 from ucp.protocol.policy import normalize_authority
+from ucp.protocol.versions import DEFAULT_UCP_VERSION
 
 if TYPE_CHECKING:
     from ucp.server.pipeline import RequestPipeline
@@ -56,6 +57,7 @@ def _forwarded(headers: Mapping[str, str], name: str) -> str | None:
     return value
 
 
+_CREATE_OPERATIONS = frozenset({"create_cart", "create_checkout"})
 _SINGLE_HEADERS = frozenset(
     {
         "host",
@@ -85,6 +87,8 @@ def ucp_error_payload(exc: UCPError) -> dict[str, Any]:
     """Format a `UCPError` as a UCP `messages` error envelope (plus extension `details`)."""
     return {
         **exc.details,
+        # PROTO-01: every response carries `ucp`; errors say so in `status`.
+        "ucp": {"version": DEFAULT_UCP_VERSION, "status": "error"},
         "messages": [
             {
                 "type": "error",
@@ -250,7 +254,10 @@ async def _handle_rest_invoke(
     await send_json_response(
         send,
         result.body,
-        status=result.status_code,
+        # The REST binding answers resource creation with 201 Created.
+        status=201
+        if operation in _CREATE_OPERATIONS and not result.replayed
+        else result.status_code,
         headers=resp_headers,
         head_only=scope.get("method") == "HEAD",
     )

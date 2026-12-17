@@ -138,7 +138,8 @@ def test_negotiate_and_build_profile() -> None:
     assert set(active) == {"dev.ucp.shopping.catalog"}
 
     doc = build_ucp_profile(
-        supported_versions=["2026-08-25"],
+        version_profiles={"2026-04-08": "https://shop.example/.well-known/ucp/2026-04-08"},
+        map_order={"payment_handlers": ["com.example.pay"]},
         services={
             "dev.ucp.shopping": [
                 {
@@ -151,5 +152,9 @@ def test_negotiate_and_build_profile() -> None:
         capabilities={"dev.ucp.shopping.catalog": [{"version": "2026-08-25"}]},
         keys=[{"kty": "EC", "crv": "P-256", "kid": "k1", "x": "a", "y": "b"}],
     )
-    assert doc["ucp"]["supported_versions"] == ["2026-08-25"]
+    assert doc["ucp"]["supported_versions"] == {
+        "2026-04-08": "https://shop.example/.well-known/ucp/2026-04-08"
+    }
+    assert doc["ucp"]["payment_handlers"] == {}
+    assert doc["ucp"]["map_order"] == {"payment_handlers": ["com.example.pay"]}
     assert len(doc["keys"]) == 1

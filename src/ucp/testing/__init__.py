@@ -15,6 +15,7 @@ from ucp.testing.fake_shop import (
     FakeOrderPort,
     FakePaymentPort,
     create_fake_shop,
+    fake_payment,
 )
 from ucp.testing.stores import FakeAuditStore, FakeIdempotencyStore, FakeOutboxStore
 
@@ -35,4 +36,5 @@ __all__ = [
     "assert_idempotency_store_contract",
     "assert_signer_contract",
     "create_fake_shop",
+    "fake_payment",
 ]

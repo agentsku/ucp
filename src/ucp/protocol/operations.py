@@ -1,58 +1,64 @@
 """Operation names, REST routes and mutation policy shared across bindings."""
 
-from typing import Annotated, Any, NotRequired, TypedDict
+from functools import cache
+from typing import Any
 
-from pydantic import Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
+from ucp_sdk.models import schemas as ucp_models
 
 from ucp.core.errors import UCPError
+from ucp.jose import json_compact
 
-type Identifier = Annotated[str, Field(min_length=1)]
-type Positive = Annotated[int, Field(gt=0)]
+SERVER_OWNED_FIELDS = frozenset(
+    {
+        "id",
+        "status",
+        "totals",
+        "order",
+        "permalink_url",
+        "continue_url",
+        "expires_at",
+        "messages",
+        "links",
+        "ucp",
+    }
+)
+"""Top-level fields only the business sets; a request carrying any of them is rejected."""
 
-
-class _Item(TypedDict, closed=True):
-    id: Identifier
-
-
-class _Line(TypedDict, closed=True):
-    item: _Item
-    quantity: NotRequired[Positive]
-
-
-class _SkuLine(TypedDict, closed=True):
-    sku_id: Identifier
-    quantity: NotRequired[Positive]
-
-
-class _Cart(TypedDict, closed=True, total=False):
-    line_items: list[_Line | _SkuLine]
-
-
-class _Checkout(TypedDict, closed=True, total=False):
-    line_items: list[_Line | _SkuLine]
-    buyer: dict[str, Any]
-    fulfillment: dict[str, Any]
+SERVER_OWNED_LINE_FIELDS = frozenset({"totals"})
+SERVER_OWNED_ITEM_FIELDS = frozenset({"price", "unit_price", "title", "image_url"})
+"""Response-only line item / item fields: prices and descriptions come from the catalog, so a
+client can never smuggle them in through the open request models."""
 
 
-class _Update(TypedDict, closed=True, total=False):
-    line_items: list[_Line | _SkuLine]
-    buyer: dict[str, Any]
-    fulfillment: dict[str, Any]
-    version: Positive
+def _owned_nested(body: dict[str, Any]) -> bool:
+    lines = body.get("line_items")
+    for line in lines if isinstance(lines, list) else ():
+        if not isinstance(line, dict):
+            continue
+        item = line.get("item")
+        if SERVER_OWNED_LINE_FIELDS & line.keys() or (
+            isinstance(item, dict) and SERVER_OWNED_ITEM_FIELDS & item.keys()
+        ):
+            return True
+    return False
 
 
-class _Completion(TypedDict, closed=True, total=False):
-    version: Positive
-    payment: dict[str, Any]
-
-
-_PATCHES: dict[str, TypeAdapter[Any]] = {
-    "create_cart": TypeAdapter(_Cart),
-    "update_cart": TypeAdapter(_Cart),
-    "create_checkout": TypeAdapter(_Checkout),
-    "update_checkout": TypeAdapter(_Update),
-    "complete_checkout": TypeAdapter(_Completion),
+_PATCHES: dict[str, type[BaseModel]] = {
+    "create_cart": ucp_models.CartCreateRequest,
+    "update_cart": ucp_models.CartUpdateRequest,
+    "create_checkout": ucp_models.CheckoutCreateRequest,
+    "update_checkout": ucp_models.CheckoutUpdateRequest,
+    "complete_checkout": ucp_models.CheckoutCompleteRequest,
 }
+"""Official UCP 2026-08-25 request models (PROTO-05). They are open (`additionalProperties`),
+so extension fields such as discounts, attribution or loyalty pass through."""
+
+
+@cache
+def _field_adapter(operation: str, name: str) -> TypeAdapter[Any] | None:
+    field = _PATCHES[operation].model_fields.get(name)
+    return None if field is None else TypeAdapter(field.annotation or Any)
 
 
 EXTENSIBLE_OPERATIONS = frozenset({"complete_checkout"})
@@ -65,12 +71,15 @@ def validate_patch(
     *,
     extension_fields: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
-    """Whitelist client fields, including nested line items, before calling any adapter.
+    """Validate a mutation body before any adapter runs (PROTO-05).
+
+    Each official field present is checked against its UCP 2026-08-25 type (line items need
+    `item.id` and an integer `quantity`; payments need `instruments`). Partial updates are
+    accepted. Unknown fields pass through as extensions; server-owned fields are rejected.
 
     On `complete_checkout`, top-level objects named in `extension_fields` pass through for
     the owning `CheckoutExtension` to validate; everywhere else they are server-owned.
     """
-    adapter = _PATCHES[operation]
     body_key = ROUTES[operation][2]
     body = payload.get(body_key or "", {})
     blocks: dict[str, Any] = {}
@@ -79,12 +88,26 @@ def validate_patch(
         if any(not isinstance(v, dict) for v in blocks.values()):
             raise UCPError("Extension fields must be objects", code=400, reason="invalid_request")
         body = {k: v for k, v in body.items() if k not in blocks}
-    try:
-        return {**adapter.validate_python(body, strict=True), **blocks}
-    except ValidationError as exc:
-        raise UCPError(
-            "Invalid or server-owned fields", code=400, reason="invalid_request"
-        ) from exc
+    if not isinstance(body, dict):
+        raise UCPError("Request body must be an object", code=400, reason="invalid_request")
+    version = body.get("version")
+    if (
+        (SERVER_OWNED_FIELDS | extension_fields) & body.keys()
+        # `_`-prefixed fields are private server state; no UCP field starts with `_`.
+        or any(isinstance(k, str) and k.startswith("_") for k in body)
+        or _owned_nested(body)
+        or (version is not None and (type(version) is not int or version < 1))
+    ):
+        raise UCPError("Invalid or server-owned fields", code=400, reason="invalid_request")
+    for name, value in body.items():
+        adapter = _field_adapter(operation, name)
+        if adapter is None:
+            continue  # an extension's field: the owning extension or port interprets it
+        try:
+            adapter.validate_json(json_compact(value), strict=True)  # `true` is no quantity
+        except ValidationError as exc:
+            raise UCPError(f"Invalid {name!r} field", code=400, reason="invalid_request") from exc
+    return {**body, **blocks}
 
 
 def input_schema(
@@ -95,12 +118,12 @@ def input_schema(
     definitions = {}
     if body_key:
         properties[body_key] = (
-            _PATCHES[operation].json_schema() if operation in _PATCHES else {"type": "object"}
+            _PATCHES[operation].model_json_schema() if operation in _PATCHES else {"type": "object"}
         )
         definitions = properties[body_key].pop("$defs", {})
         if operation in EXTENSIBLE_OPERATIONS:
             for name in sorted(extension_fields):
-                properties[body_key]["properties"][name] = {"type": "object"}
+                properties[body_key].setdefault("properties", {})[name] = {"type": "object"}
     if operation in ID_REQUIRED:
         properties["id"] = {"type": "string", "minLength": 1}
     return {

@@ -283,9 +283,23 @@ def parse_checkout(raw: dict[str, Any], *, merchant_host: str) -> Checkout:
         expires_at=ucp_chk.expires_at.isoformat() if ucp_chk.expires_at else None,
         buyer=buyer_raw if isinstance(buyer_raw, dict) else None,
         fulfillment=fulfillment_raw if isinstance(fulfillment_raw, dict) else None,
+        policies=_dicts(raw.get("policies")),
+        actions=_dict(raw.get("actions")),
+        links=_dicts(raw.get("links")),
+        payment=_dict(raw.get("payment")),
+        order=_dict(raw.get("order")),
+        cart_id=ucp_chk.cart_id,
         version=raw.get("version"),
         raw=raw,
     )
+
+
+def _dict(value: Any) -> dict[str, Any] | None:
+    return value if isinstance(value, dict) else None
+
+
+def _dicts(value: Any) -> tuple[dict[str, Any], ...]:
+    return tuple(v for v in value if isinstance(v, dict)) if isinstance(value, list) else ()
 
 
 def parse_order(raw: dict[str, Any], *, merchant_host: str) -> Order:

@@ -17,6 +17,7 @@ from ucp.testing import (
     FakeOrderPort,
     FakePaymentPort,
     StaticProfileFetcher,
+    fake_payment,
 )
 
 
@@ -61,7 +62,7 @@ async def main() -> None:
 
             completed = await discovered.complete_checkout(
                 checkout.data.id,
-                payment={"token": "demo-tok"},
+                payment=fake_payment("demo-tok"),
             )
             print(f"Completed checkout {completed.data.id} ({completed.data.status})")
 

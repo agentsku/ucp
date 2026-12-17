@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -21,7 +21,11 @@ from ucp.protocol.checkout import (
     transition,
     verify_totals_unchanged,
 )
-from ucp.protocol.discovery import build_ucp_profile
+from ucp.protocol.discovery import (
+    build_ucp_profile,
+    canonical_entity_urls,
+    namespace_authority_ok,
+)
 from ucp.protocol.operations import validate_patch
 from ucp.protocol.versions import DEFAULT_UCP_VERSION, SHOPPING_SERVICE
 from ucp.server.extensions import Authorizer, CheckoutExtension
@@ -43,6 +47,46 @@ from ucp.server.ports import (
 if TYPE_CHECKING:
     from ucp.server.pipeline import PipelineConfig, RequestPipeline
     from ucp.transports._asgi import ASGIApp
+
+
+def _extension_urls(ext: CheckoutExtension) -> Callable[[str], dict[str, str]]:
+    """Per-version `spec`/`schema` URLs: declared by the extension, else canonical ucp.dev."""
+    schema = getattr(ext, "schema", None)
+    if schema is not None:
+        if not namespace_authority_ok(ext.name, schema):
+            raise ValueError(f"Extension {ext.name} schema must be served from its namespace")
+        spec = getattr(ext, "spec", None)
+        urls = {"schema": schema, **({"spec": spec} if spec else {})}
+        return lambda _version: dict(urls)
+    try:
+        canonical_entity_urls(ext.name, DEFAULT_UCP_VERSION)
+    except ValueError as exc:
+        raise ValueError(f"Extension {ext.name} must declare a `schema` URL") from exc
+    return lambda version: canonical_entity_urls(ext.name, version)
+
+
+CHECKOUT = "dev.ucp.shopping.checkout"
+
+
+def selected_instrument(payment: Any) -> dict[str, Any]:
+    """The instrument to charge: the one marked `selected: true`, or the only one (PROTO-04)."""
+    instruments = payment.get("instruments") if isinstance(payment, Mapping) else None
+    if not isinstance(instruments, list) or not instruments:
+        raise UCPError("Payment instruments are required", code=400, reason="invalid_request")
+    chosen = [i for i in instruments if isinstance(i, dict) and i.get("selected") is True]
+    if len(chosen) == 1:
+        return chosen[0]
+    if not chosen and len(instruments) == 1 and isinstance(instruments[0], dict):
+        return instruments[0]
+    raise UCPError("Select exactly one payment instrument", code=400, reason="invalid_request")
+
+
+def _parents(entries: Sequence[Mapping[str, Any]]) -> set[str]:
+    parents: set[str] = set()
+    for entry in entries:
+        ext = entry.get("extends")
+        parents.update([ext] if isinstance(ext, str) else ext or ())
+    return parents
 
 
 def _require_port[P](port: P | None, capability: str) -> P:
@@ -71,6 +115,7 @@ class MerchantServer:
         extensions: Sequence[CheckoutExtension] = (),
         complete_checkout_enabled: bool = True,
         handoff_base_url: str | None = None,
+        version_profiles: Mapping[str, str] | None = None,
     ) -> None:
         resolved_keys = signer if signer is not None else keys
         self._base_profile = dict(profile) if profile is not None else {}
@@ -92,6 +137,8 @@ class MerchantServer:
         self.extensions: tuple[CheckoutExtension, ...] = tuple(extensions)
         self.complete_checkout_enabled = complete_checkout_enabled
         self.handoff_base_url = handoff_base_url
+        self.version_profiles = dict(version_profiles or {})
+        self._extension_urls = {ext.name: _extension_urls(ext) for ext in extensions}
 
     @property
     def signer(self) -> Signer | None:
@@ -159,7 +206,6 @@ class MerchantServer:
     def advertised_capabilities(self) -> dict[str, list[dict[str, Any]]]:
         """Only advertise capabilities backed by a configured port."""
         caps: dict[str, list[dict[str, Any]]] = {}
-        versions = [{"version": v} for v in self.supported_versions]
         for name, port in (
             ("dev.ucp.shopping.catalog", self.catalog),
             ("dev.ucp.shopping.cart", self.cart),
@@ -167,11 +213,15 @@ class MerchantServer:
             ("dev.ucp.shopping.order", self.order),
         ):
             if port is not None:
-                caps[name] = list(versions)
+                caps[name] = [
+                    {"version": v, **canonical_entity_urls(name, v)}
+                    for v in self.supported_versions
+                ]
         for ext in self.extensions:
             if ext.extends in caps:
                 caps[ext.name] = [
-                    {"version": v, "extends": ext.extends} for v in self.supported_versions
+                    {"version": v, **self._extension_urls[ext.name](v), "extends": ext.extends}
+                    for v in self.supported_versions
                 ]
         return caps
 
@@ -187,21 +237,61 @@ class MerchantServer:
         if mcp_endpoint or rest_endpoint:
             entries: list[dict[str, Any]] = []
             for v in self.supported_versions:
+                spec = f"https://ucp.dev/{v}/specification/overview/"
                 if mcp_endpoint:
-                    entries.append({"version": v, "transport": "mcp", "endpoint": mcp_endpoint})
+                    entries.append(
+                        {
+                            "version": v,
+                            "spec": spec,
+                            "schema": f"https://ucp.dev/{v}/services/shopping/mcp.openrpc.json",
+                            "transport": "mcp",
+                            "endpoint": mcp_endpoint,
+                        }
+                    )
                 if rest_endpoint:
-                    entries.append({"version": v, "transport": "rest", "endpoint": rest_endpoint})
+                    entries.append(
+                        {
+                            "version": v,
+                            "spec": spec,
+                            "schema": f"https://ucp.dev/{v}/services/shopping/rest.openapi.json",
+                            "transport": "rest",
+                            "endpoint": rest_endpoint,
+                        }
+                    )
             services[SHOPPING_SERVICE] = entries
 
         jwks = published_jwks(self.keys) if self.keys is not None else []
         return build_ucp_profile(
             version=self.supported_versions[0] if self.supported_versions else DEFAULT_UCP_VERSION,
-            supported_versions=self.supported_versions,
+            version_profiles=self.version_profiles,
             services=services,
             capabilities=self.advertised_capabilities(),
             payment_handlers=ucp_meta.get("payment_handlers"),
             keys=jwks,
         )
+
+    def response_ucp(self, root: str, ctx: RequestContext, existing: Any = None) -> dict[str, Any]:
+        """PROTO-01 response envelope: the protocol version and only the active capabilities
+        relevant to the response (`root` plus negotiated extensions of it).
+
+        With no negotiated capabilities (development without a profile fetcher) the shop's
+        own advertised capabilities stand in.
+        """
+        offered = self.advertised_capabilities()
+        active = dict(ctx.negotiated_capabilities) or {
+            k: v[0]["version"] for k, v in offered.items()
+        }
+        relevant = {
+            name: [{"version": version}]
+            for name, version in active.items()
+            if name == root or root in _parents(offered.get(name, ()))
+        }
+        block = dict(existing) if isinstance(existing, Mapping) else {}
+        block.pop("status", None)
+        if root == CHECKOUT:  # checkout responses must name the payment handlers on offer
+            handlers = (self._base_profile.get("ucp") or {}).get("payment_handlers") or {}
+            block.setdefault("payment_handlers", dict(handlers))
+        return {**block, "version": ctx.protocol_version, "capabilities": relevant}
 
     def extension_fields(self) -> frozenset[str]:
         """Checkout wire fields owned by registered extensions."""
@@ -391,7 +481,9 @@ class MerchantServer:
             if authorizer is not None:
                 result = await authorizer(key)
             else:
-                result = await provider.authorize(record.snapshot, patch.get("payment", {}), key)
+                result = await provider.authorize(
+                    record.snapshot, selected_instrument(patch.get("payment")), key
+                )
         except TimeoutError:
             return pending.snapshot
         except UCPError as exc:
@@ -417,6 +509,8 @@ class MerchantServer:
         if not cid:
             raise UCPError("Missing checkout ID", code=500)
         snapshot = self._strip_extensions({**snapshot, "version": (version or 0) + 1})
+        # The envelope is part of what extensions sign, so it is final before sealing.
+        snapshot["ucp"] = self.response_ucp(CHECKOUT, owner, snapshot.get("ucp"))
         if self.payment is None and self.handoff_base_url:
             snapshot = handoff_checkout(
                 snapshot, continue_url=f"{self.handoff_base_url.rstrip('/')}/{cid}"

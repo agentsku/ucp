@@ -5,6 +5,7 @@ import pytest
 
 from ucp.client import CommerceClient
 from ucp.protocol import AgentProfile, AllowlistHostPolicy, UCPError
+from ucp.testing import fake_payment
 from ucp.transports import MCPTransport, RESTTransport
 
 DISCOUNT = "dev.ucp.shopping.discount"
@@ -178,11 +179,11 @@ async def test_negotiate_search_lookup_and_checkout_over_mcp() -> None:
         completed = await client.complete_checkout(
             "shop.example",
             "chk-1",
-            payment={"token": "tok"},
+            payment=fake_payment("tok"),
             extension_fields={"discounts": {"codes": ["WELCOME"]}},
         )
         assert completed.data.status == "completed"
-        await client.complete_checkout("shop.example", "chk-1", payment={"token": "tok"})
+        await client.complete_checkout("shop.example", "chk-1", payment=fake_payment("tok"))
 
         canceled = await client.cancel_checkout("shop.example", "chk-1")
         assert canceled.data.status == "canceled"
@@ -195,7 +196,7 @@ async def test_negotiate_search_lookup_and_checkout_over_mcp() -> None:
     complete_args = arguments["complete_checkout"][0]
     assert complete_args["id"] == "chk-1"
     assert complete_args["checkout"] == {
-        "payment": {"token": "tok"},
+        "payment": fake_payment("tok"),
         "discounts": {"codes": ["WELCOME"]},
     }
     assert complete_args["meta"]["idempotency-key"]

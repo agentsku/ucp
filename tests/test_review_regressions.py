@@ -34,6 +34,7 @@ from ucp.testing import (
     FakePaymentPort,
     StaticProfileFetcher,
     create_fake_shop,
+    fake_payment,
 )
 from ucp.testing.stores import FakeIdempotencyStore, FakeOutboxStore
 from ucp.transports import MCPTransport, RESTTransport, rest
@@ -61,7 +62,12 @@ async def test_shared_repository_compare_and_swap():
     created = await workers[0].handle_operation("create_checkout", CREATE, CTX)
     cid = created["id"]
     results = await asyncio.gather(
-        *(w.handle_operation("complete_checkout", {"id": cid}, CTX) for w in workers),
+        *(
+            w.handle_operation(
+                "complete_checkout", {"id": cid, "checkout": {"payment": fake_payment()}}, CTX
+            )
+            for w in workers
+        ),
         return_exceptions=True,
     )
     assert sum(isinstance(r, ConflictError) for r in results) == 1
@@ -89,7 +95,9 @@ async def test_order_recovery_and_scoped_cart():
     shop.order = Offline()
     chk = await shop.handle_operation("create_checkout", CREATE, CTX)
     with pytest.raises(StoreUnavailableError):
-        await shop.handle_operation("complete_checkout", {"id": chk["id"]}, CTX)
+        await shop.handle_operation(
+            "complete_checkout", {"id": chk["id"], "checkout": {"payment": fake_payment()}}, CTX
+        )
     shop.order = FakeOrderPort()
     completed = await shop.reconcile_checkout(chk["id"])
     assert (await shop.order.get(completed["order"]["id"], CTX))["checkout_id"] == chk["id"]
@@ -429,11 +437,15 @@ async def test_bad_webhook_cannot_block_later_orders():
 
 async def test_plain_requests_cannot_modify_protected_fields():
     shop = create_fake_shop()
-    for line in [
-        {"item": {"id": "sku-sneakers-42", "price": 1}},
-        {"sku_id": "sku-sneakers-42", "quantity": True},
+    for line, message in [
+        ({"item": {"id": "sku-sneakers-42", "price": 1}, "quantity": 1}, "server-owned"),
+        ({"item": {"id": "sku-sneakers-42", "title": "x"}, "quantity": 1}, "server-owned"),
+        ({"item": {"id": "sku-sneakers-42"}, "quantity": 1, "totals": []}, "server-owned"),
+        ({"sku_id": "sku-sneakers-42", "quantity": 1}, "Invalid 'line_items'"),
+        ({"item": {"id": "sku-sneakers-42"}, "quantity": True}, "Invalid 'line_items'"),
+        ({"item": {"id": "sku-sneakers-42"}}, "Invalid 'line_items'"),
     ]:
-        with pytest.raises(UCPError, match="server-owned"):
+        with pytest.raises(UCPError, match=message):
             await shop.handle_operation(
                 "create_checkout", {"checkout": {"line_items": [line]}}, CTX
             )
@@ -441,7 +453,9 @@ async def test_plain_requests_cannot_modify_protected_fields():
     handoff = await no_payment.handle_operation("create_checkout", CREATE, CTX)
     assert handoff == await no_payment.handle_operation("get_checkout", {"id": handoff["id"]}, CTX)
     assert handoff == await no_payment.handle_operation(
-        "complete_checkout", {"id": handoff["id"], "checkout": {"payment": {"token": "skip"}}}, CTX
+        "complete_checkout",
+        {"id": handoff["id"], "checkout": {"payment": fake_payment("skip")}},
+        CTX,
     )
 
 
@@ -638,7 +652,9 @@ async def test_wire_models_reject_coerced_amounts(value):
     shop = create_fake_shop()
     cart = await shop.handle_operation("create_cart", {"cart": {"line_items": LINES}}, CTX)
     checkout = await shop.handle_operation("create_checkout", CREATE, CTX)
-    completed = await shop.handle_operation("complete_checkout", {"id": checkout["id"]}, CTX)
+    completed = await shop.handle_operation(
+        "complete_checkout", {"id": checkout["id"], "checkout": {"payment": fake_payment()}}, CTX
+    )
     order = await shop.handle_operation("get_order", {"id": completed["order"]["id"]}, CTX)
     for parse, snapshot in [(parse_cart, cart), (parse_checkout, checkout), (parse_order, order)]:
         snapshot["totals"][-1]["amount"] = value
@@ -666,7 +682,9 @@ async def test_checkout_expiration_blocks_new_attempts_but_allows_reconciliation
         cid = (await shop.handle_operation("create_checkout", CREATE, CTX))["id"]
         port._sessions[cid].snapshot["expires_at"] = expires
         with pytest.raises(ConflictError) as err:
-            await shop.handle_operation("complete_checkout", {"id": cid}, CTX)
+            await shop.handle_operation(
+                "complete_checkout", {"id": cid, "checkout": {"payment": fake_payment()}}, CTX
+            )
         assert err.value.reason == "checkout_expired"
         assert port._sessions[cid].payment_key is None
     assert not provider._records
@@ -675,7 +693,9 @@ async def test_checkout_expiration_blocks_new_attempts_but_allows_reconciliation
     port._sessions[cid].snapshot["expires_at"] = (
         clock.utc_now() + timedelta(seconds=1)
     ).isoformat()
-    pending = await shop.handle_operation("complete_checkout", {"id": cid}, CTX)
+    pending = await shop.handle_operation(
+        "complete_checkout", {"id": cid, "checkout": {"payment": fake_payment()}}, CTX
+    )
     assert pending["status"] == "complete_in_progress"
     clock.advance(1)
     assert (await shop.reconcile_checkout(cid))["status"] == "completed"
@@ -697,11 +717,15 @@ async def test_checkout_cannot_lose_currency_or_change_total_shape_before_paymen
         original = snapshot.copy()
         snapshot.update(change)
         with pytest.raises(ConflictError) as err:
-            await shop.handle_operation("complete_checkout", {"id": cid}, CTX)
+            await shop.handle_operation(
+                "complete_checkout", {"id": cid, "checkout": {"payment": fake_payment()}}, CTX
+            )
         assert err.value.reason == "price_changed"
         snapshot.update(original)
     assert not provider._records
-    await shop.handle_operation("complete_checkout", {"id": cid}, CTX)
+    await shop.handle_operation(
+        "complete_checkout", {"id": cid, "checkout": {"payment": fake_payment()}}, CTX
+    )
     port._sessions[cid] = replace(port._sessions[cid], approved_total=None)
     with pytest.raises(ConflictError):
         await shop.reconcile_checkout(cid)

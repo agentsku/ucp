@@ -486,11 +486,15 @@ def dispatch(shop: Shop) -> Handler:
     """The innermost handler: run the operation on the `Shop`."""
 
     async def handler(call: Call) -> PipelineResponse:
+        operation = call.request.operation
         body = await shop.handle_operation(
-            call.request.operation,
+            operation,
             {k: v for k, v in call.request.payload.items() if k != "meta"},
             call.ctx,
         )
+        if not operation.endswith("_checkout"):  # checkouts get theirs before sealing
+            root = OPERATION_CAPABILITIES[operation]
+            body = {**body, "ucp": shop.response_ucp(root, call.ctx, body.get("ucp"))}
         return PipelineResponse(status_code=200, body=body, headers={"X-Trace-Id": call.trace_id})
 
     return handler

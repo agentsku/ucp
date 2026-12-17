@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from ucp.core import ConflictError, RequestContext, UCPError
-from ucp.testing import FakePaymentPort, create_fake_shop
+from ucp.testing import FakePaymentPort, create_fake_shop, fake_payment
 
 CTX = RequestContext("https://agent.example")
 CREATE = {"checkout": {"line_items": [{"item": {"id": "sku-sneakers-42"}, "quantity": 1}]}}
@@ -19,7 +19,7 @@ async def _create(shop) -> dict[str, Any]:
 
 async def _complete(shop, cid: str) -> dict[str, Any]:
     return await shop.handle_operation(
-        "complete_checkout", {"id": cid, "checkout": {"payment": {}}}, CTX
+        "complete_checkout", {"id": cid, "checkout": {"payment": fake_payment()}}, CTX
     )
 
 

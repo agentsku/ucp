@@ -29,6 +29,7 @@ from ucp.testing import (
     FakeCheckoutPort,
     FakePaymentPort,
     create_fake_shop,
+    fake_payment,
 )
 from ucp.testing.stores import FakeIdempotencyStore
 from ucp.transports.mcp import MCPBinding
@@ -51,6 +52,11 @@ class LockExtension:
     @property
     def name(self) -> str:
         return self._name
+
+    @property
+    def schema(self) -> str:
+        """Served from the extension's own namespace authority (example.com)."""
+        return "https://example.com/ucp/lock.json"
 
     @property
     def extends(self) -> str:
@@ -116,7 +122,16 @@ async def test_extension_is_advertised_and_seals_every_offer() -> None:
     ext = LockExtension()
     shop = create_fake_shop(extensions=[ext])
     caps = shop.advertised_capabilities()
-    assert caps[LOCK] == [{"version": "2026-08-25", "extends": "dev.ucp.shopping.checkout"}]
+    assert caps[LOCK] == [
+        {
+            "version": "2026-08-25",
+            "schema": "https://example.com/ucp/lock.json",
+            "extends": "dev.ucp.shopping.checkout",
+        }
+    ]
+    assert caps["dev.ucp.shopping.checkout"][0]["schema"] == (
+        "https://ucp.dev/2026-08-25/schemas/shopping/checkout.json"
+    )
     assert LOCK in (await shop.profile_document())["ucp"]["capabilities"]
     assert shop.extension_fields() == frozenset({"lock"})
 
@@ -144,14 +159,16 @@ async def test_extension_is_advertised_and_seals_every_offer() -> None:
     for patch in [{"lock": {"token": created["lock"]["token"]}}, {}]:
         with pytest.raises(UCPError, match="Lock token required") as rejected:
             await shop.handle_operation(
-                "complete_checkout", {"id": created["id"], "checkout": patch}, CTX
+                "complete_checkout",
+                {"id": created["id"], "checkout": {**patch, "payment": fake_payment()}},
+                CTX,
             )
         assert rejected.value.details == {"lock": {"receipt": "rejected:mandate_required"}}
     assert ext.authorized == []
 
     done = await shop.handle_operation(
         "complete_checkout",
-        {"id": created["id"], "checkout": {"lock": updated["lock"], "payment": {}}},
+        {"id": created["id"], "checkout": {"lock": updated["lock"], "payment": fake_payment()}},
         CTX,
     )
     assert done["status"] == "completed"
@@ -168,15 +185,18 @@ async def test_locked_checkout_fails_closed_without_its_extension() -> None:
     restarted = Shop(checkout=first.checkout, payment=first.payment, keys=first.keys)
     with pytest.raises(UCPError) as err:
         await restarted.handle_operation(
-            "complete_checkout", {"id": created["id"], "checkout": {"payment": {}}}, CTX
+            "complete_checkout", {"id": created["id"], "checkout": {"payment": fake_payment()}}, CTX
         )
     assert err.value.http_status == 503 and err.value.reason == "extension_unavailable"
-    # Without the extension its wire field is just a server-owned field.
+    # Without the extension its wire field is an unknown extension field: it passes request
+    # validation, but the security lock still refuses to complete (PROTO-05, fail closed).
     with pytest.raises(UCPError) as err:
         await restarted.handle_operation(
-            "complete_checkout", {"id": created["id"], "checkout": {"lock": {}}}, CTX
+            "complete_checkout",
+            {"id": created["id"], "checkout": {"lock": {}, "payment": fake_payment()}},
+            CTX,
         )
-    assert err.value.reason == "invalid_request"
+    assert err.value.reason == "extension_unavailable"
 
 
 async def test_only_one_extension_may_gate_completion() -> None:
@@ -214,12 +234,18 @@ def test_extension_registration_is_validated() -> None:
 
 def test_extension_fields_in_patch_validation_and_tool_schemas() -> None:
     fields = frozenset({"lock"})
-    body = {"checkout": {"payment": {}, "lock": {"token": "t"}}}
+    body = {"checkout": {"payment": fake_payment(), "lock": {"token": "t"}}}
     assert validate_patch("complete_checkout", body, extension_fields=fields) == {
-        "payment": {},
+        "payment": fake_payment(),
         "lock": {"token": "t"},
     }
-    for bad in [{"checkout": {"lock": "not-an-object"}}, body]:
+    # A registered extension's field is server-owned outside completion.
+    with pytest.raises(UCPError, match="server-owned"):
+        validate_patch(
+            "update_checkout", {"checkout": {"lock": {"token": "t"}}}, extension_fields=fields
+        )
+    assert validate_patch("complete_checkout", body) == body["checkout"]  # unregistered: open
+    for bad in [{"checkout": {"lock": "not-an-object"}}]:
         with pytest.raises(UCPError) as err:
             validate_patch(
                 "complete_checkout",
@@ -304,6 +330,11 @@ class RecordingExtension:
     def name(self) -> str:
         return LOCK
 
+    @property
+    def schema(self) -> str:
+        """Served from the extension's own namespace authority (example.com)."""
+        return "https://example.com/ucp/lock.json"
+
     def verify_response(
         self,
         operation: str,
@@ -346,12 +377,12 @@ async def test_client_extension_verifies_responses_and_refreshes_keys_once() -> 
         assert session.supports(LOCK)
         done = await session.complete_checkout(
             "chk-1",
-            payment={"token": "p"},
+            payment=fake_payment("p"),
             extension_fields={"lock": {"token": "tok"}},
             require_capability=LOCK,
         )
         assert done.data.id == "chk-1"
-        assert bodies[-1] == {"payment": {"token": "p"}, "lock": {"token": "tok"}}
+        assert bodies[-1] == {"payment": fake_payment("p"), "lock": {"token": "tok"}}
         assert ext.calls == [("complete_checkout", 0), ("complete_checkout", 0)]
         assert hits["profile"] == 2  # one forced refresh after key_not_found
 
@@ -369,7 +400,7 @@ async def test_client_requires_negotiated_capability() -> None:
         )
         with pytest.raises(UCPError, match=f"did not negotiate {LOCK}"):
             await client.complete_checkout(
-                "shop.example", "chk-1", payment={}, require_capability=LOCK
+                "shop.example", "chk-1", payment=fake_payment(), require_capability=LOCK
             )
         profile = await client.discover("shop.example")
         session = MerchantSession(client, profile)
@@ -427,7 +458,7 @@ async def test_attestation_crosses_the_rest_wire_and_skips_pending_payments() ->
     offer = await pending.handle_operation("create_checkout", CREATE, CTX)
     result = await pending.handle_operation(
         "complete_checkout",
-        {"id": offer["id"], "checkout": {"lock": offer["lock"], "payment": {}}},
+        {"id": offer["id"], "checkout": {"lock": offer["lock"], "payment": fake_payment()}},
         CTX,
     )
     assert result["status"] == "complete_in_progress" and "lock" not in result

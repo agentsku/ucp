@@ -96,8 +96,23 @@ class Checkout(BaseModel, frozen=True):
     expires_at: str | None = None
     buyer: dict[str, Any] | None = None
     fulfillment: dict[str, Any] | None = None
+    policies: tuple[dict[str, Any], ...] = ()
+    """Business policies the buyer accepts by completing (returns, terms, ...)."""
+    actions: dict[str, Any] | None = None
+    """Pending actions the platform must process (e.g. a 3DS challenge)."""
+    links: tuple[dict[str, Any], ...] = ()
+    payment: dict[str, Any] | None = None
+    order: dict[str, Any] | None = None
+    """Order confirmation once `status` is `completed`."""
+    cart_id: str | None = None
     version: int | None = None
     raw: dict[str, Any] = Field(default_factory=dict)
+
+    @property
+    def permalink_url(self) -> str | None:
+        """The business URL of the confirmed order, when completed."""
+        url = (self.order or {}).get("permalink_url")
+        return url if isinstance(url, str) else None
 
 
 class OrderFulfillmentEvent(BaseModel, frozen=True):

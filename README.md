@@ -72,6 +72,25 @@ the negotiated capabilities get `403 capability_not_negotiated`) → validation 
 operations fail closed with `503`. In-memory stores are test doubles in `ucp.testing` and
 `PipelineConfig.production()` rejects them.
 
+**Wire conformance (UCP 2026-08-25).** Everything on the wire is checked against the official
+`ucp-sdk` models:
+
+- `/.well-known/ucp` is a valid business profile: every capability and service carries its
+  canonical `ucp.dev` `spec`/`schema` URLs, `payment_handlers` is always present, and
+  `version_profiles={"2026-04-08": url}` publishes older versions as `supported_versions`.
+- Every response carries `ucp: {version, capabilities}`, listing only the negotiated
+  capabilities relevant to the operation; error bodies carry `ucp.status: "error"`. REST
+  `create_cart` / `create_checkout` answer `201 Created`.
+- Request bodies are validated field by field against the official request models. They are
+  open, so extension fields (discounts, attribution, ...) pass through, but server-owned fields
+  (`totals`, `status`, `_`-prefixed state, item `price`/`title`, ...) are rejected. Line items
+  need `item.id` and an integer `quantity`; completion needs `payment.instruments`, and
+  `PaymentPort.authorize` receives the one `selected` instrument.
+- Namespace authority: a capability, handler or extension whose `schema` URL is not served from
+  the authority in its name (`dev.ucp.*` → `ucp.dev`, `com.example.*` → `example.com`) is
+  dropped during discovery and negotiation. Extensions outside `dev.ucp.*` must declare a
+  `schema` on their own origin.
+
 `MerchantServer` (`Shop`) + `RequestPipeline` + `rest.create_app` / `mcp.create_app` remain
 available for custom assembly.
 
@@ -91,7 +110,20 @@ async with UCPClient(
     sku = catalog.data[0].variants[0].sku_id
 
     checkout = await shop.create_checkout(line_items=[{"item": {"id": sku}, "quantity": 1}])
-    completed = await shop.complete_checkout(checkout.data.id, payment={"token": "tok_..."})
+    completed = await shop.complete_checkout(
+        checkout.data.id,
+        payment={
+            "instruments": [
+                {
+                    "id": "pi_1",
+                    "handler_id": "processor_tokenizer",  # a handler from the merchant profile
+                    "type": "card",
+                    "selected": True,
+                    "credential": {"type": "PAYMENT_GATEWAY", "token": "tok_..."},
+                }
+            ]
+        },
+    )
 ```
 
 ### Monetary Values (`Money`)
@@ -131,12 +163,12 @@ Guarantees enforced by `ucp`:
 | Module | Key Exports | Purpose |
 |---|---|---|
 | `ucp.core` | `Money`, `RequestContext`, `UCPMessage`, `UCPResponse`, `UCPError`, `Severity`, `redact`, `safe_path_segment`, `Clock`, `SystemClock`, `FakeClock`, `UNSET` | Minor-unit money (ISO 4217, codes upper-cased), typed errors with UCP severities and redacted wire messages, injection-safe path segments, request context, clocks, and envelopes |
-| `ucp.protocol` | `negotiate`, `negotiate_session`, `build_ucp_profile`, `transition`, `sign_request`, `verify_request`, `sign_order_webhook`, `verify_order_webhook`, `SafeHTTPSHostPolicy`, `AllowlistHostPolicy` | Discovery, capability negotiation, checkout state machine, RFC 9421 signatures, SSRF host policies |
+| `ucp.protocol` | `negotiate`, `negotiate_session`, `build_ucp_profile`, `namespace_authority_ok`, `canonical_entity_urls`, `transition`, `sign_request`, `verify_request`, `sign_order_webhook`, `verify_order_webhook`, `SafeHTTPSHostPolicy`, `AllowlistHostPolicy` | Discovery, capability negotiation, checkout state machine, RFC 9421 signatures, SSRF host policies |
 | `ucp.server` | `MerchantApp`, `MerchantServer`/`Shop`, `CheckoutExtension`, `RequestPipeline`, `Middleware`, `compose`, `PipelineConfig`, `CatalogPort`, `CartPort`, `CheckoutPort`, `OrderPort`, `PaymentPort`, `IdempotencyStore`, `AuditStore`, `OutboxStore`, `MokaReplayCache` | ASGI merchant app, hexagonal server facade, extension registry, ports, middleware chain |
 | `ucp.client` | `UCPClient`, `MerchantSession`, `ClientExtension`, `CommerceClient`, `SafeProfileFetcher`, `make_guarded_client`, `CircuitBreaker` | Async client, SSRF-guarded profile fetcher, circuit breaker |
 | `ucp.transports` | `MCPTransport`, `RESTTransport`, `UCPTransport`, `mcp.create_app`, `rest.create_app` | Stateless MCP & REST client transports and zero-dependency ASGI server factories |
 | `ucp.jose` | `Signer`, `LocalSigner`, `KeyRing`, `jws_sign`, `jws_verify`, `parse_jwk_set` | JOSE facade (`ES256`/`ES384`/`ES512`, `Ed25519`, legacy `EdDSA`) with RFC 8785 JCS; one async `Signer` (`kid`, `alg`, `public_jwk()`, `sign()`) for local keys and KMS/HSM adapters |
-| `ucp.testing` | `create_fake_shop`, fake ports & agent, `FakeIdempotencyStore`, `FakeAuditStore`, `FakeOutboxStore`, contract suites | In-memory test doubles (never for production) and adapter contract tests |
+| `ucp.testing` | `create_fake_shop`, `fake_payment`, fake ports & agent, `FakeIdempotencyStore`, `FakeAuditStore`, `FakeOutboxStore`, contract suites | In-memory test doubles (never for production) and adapter contract tests |
 
 ---
 

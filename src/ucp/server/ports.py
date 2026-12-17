@@ -89,7 +89,7 @@ class PaymentPort(Protocol):
     async def authorize(
         self, checkout: dict[str, Any], instrument: dict[str, Any], key: str
     ) -> dict[str, Any]:
-        """Authorize payment for `checkout` using idempotency reference `key`."""
+        """Authorize `checkout` with the buyer's selected `instrument` under reference `key`."""
 
     async def status(self, key: str) -> dict[str, Any]:
         """Query the payment provider status for idempotency reference `key`."""

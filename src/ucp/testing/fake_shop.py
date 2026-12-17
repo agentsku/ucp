@@ -351,3 +351,18 @@ def create_fake_shop(
         extensions=extensions,
         handoff_base_url=handoff_base_url,
     )
+
+
+def fake_payment(token: str = "tok", *, handler_id: str = "fake_handler") -> dict[str, Any]:  # noqa: S107
+    """A UCP 2026-08-25 `payment` completion object with one selected tokenized instrument."""
+    return {
+        "instruments": [
+            {
+                "id": f"pi_{token}",
+                "handler_id": handler_id,
+                "type": "card",
+                "selected": True,
+                "credential": {"type": "PAYMENT_GATEWAY", "token": token},
+            }
+        ]
+    }

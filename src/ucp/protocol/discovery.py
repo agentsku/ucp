@@ -5,15 +5,61 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast, get_args
+from urllib.parse import urlsplit
 
 from ucp.core.errors import UCPError
 from ucp.core.types import freeze_mapping
+from ucp.jose import JOSEError, parse_jwk_set
 from ucp.protocol.models import PaymentHandler
 from ucp.protocol.policy import HostPolicy
 from ucp.protocol.versions import DEFAULT_UCP_VERSION, SHOPPING_SERVICE
 
 type TransportKind = Literal["mcp", "rest", "a2a", "embedded"]
 _TRANSPORTS: frozenset[str] = frozenset(get_args(TransportKind.__value__))
+UCP_AUTHORITY = "dev.ucp"
+LEGACY_KEYS_VERSION = "2026-04-08"
+"""Last UCP version whose profiles published keys as `signing_keys` (PROTO-11)."""
+
+
+def namespace_authority_ok(name: str, schema_url: str) -> bool:
+    """UCP namespace authority binding (PROTO-06).
+
+    A remote `schema` URL's origin must match the authority in the entity's reverse-domain
+    name: the schema host reversed (`ucp.dev` -> `dev.ucp`) must equal the name or prefix it
+    at a label boundary. `https` only; `spec` URLs are not authority-bound.
+    """
+    try:
+        parts = urlsplit(schema_url)
+        host = (parts.hostname or "").rstrip(".").lower()
+    except ValueError:
+        return False
+    if parts.scheme != "https" or not host or parts.username or parts.password:
+        return False
+    prefix = ".".join(reversed(host.split(".")))
+    return name == prefix or name.startswith(prefix + ".")
+
+
+def canonical_entity_urls(name: str, version: str) -> dict[str, str]:
+    """`spec`/`schema` URLs published at ucp.dev for a `dev.ucp.*` capability or extension.
+
+    `dev.ucp.shopping.checkout` -> `https://ucp.dev/{version}/schemas/shopping/checkout.json`.
+    Other namespaces must declare their own URLs on their own origin.
+    """
+    if not name.startswith(UCP_AUTHORITY + "."):
+        raise ValueError(f"{name} is not in the dev.ucp namespace; declare its schema URL")
+    path = "/".join(name.removeprefix(UCP_AUTHORITY + ".").split("."))
+    spec_path = path.replace("_", "-")
+    return {
+        "spec": f"https://ucp.dev/{version}/specification/{spec_path}",
+        "schema": f"https://ucp.dev/{version}/schemas/{path}.json",
+    }
+
+
+def _authoritative(name: str, entry: Mapping[str, Any]) -> bool:
+    """Reject entities whose declared `schema` breaks the authority binding. A missing schema
+    is the publisher's conformance failure, not a provenance breach, so it is tolerated."""
+    schema = entry.get("schema")
+    return schema is None or (isinstance(schema, str) and namespace_authority_ok(name, schema))
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,7 +154,11 @@ def negotiate(
     """
     active: dict[str, dict[str, Any]] = {}
     for name, offered in business.items():
-        wanted = {e["version"] for e in platform.get(name, []) if "version" in e}
+        wanted = {
+            e["version"]
+            for e in platform.get(name, [])
+            if "version" in e and _authoritative(name, e)
+        }
         match = next((dict(e) for e in offered if e.get("version") in wanted), None)
         if match is not None:
             active[name] = match
@@ -203,6 +253,9 @@ def _parse_capabilities(
                 )
                 for item in (items if isinstance(items, list) else [items])
                 if isinstance(item, dict)
+                # PROTO-06: an entity whose schema origin does not match its namespace is
+                # rejected (and its schema never fetched).
+                and _authoritative(str(name), item)
             )
             if descs:
                 caps_map[str(name)] = descs
@@ -227,7 +280,7 @@ def _parse_payment_handlers(
     handlers: list[PaymentHandler] = []
     for name, items in raw_handlers.items():
         for item in items if isinstance(items, list) else [items]:
-            if isinstance(item, dict) and item.get("id"):
+            if isinstance(item, dict) and item.get("id") and _authoritative(str(name), item):
                 handlers.append(
                     PaymentHandler(
                         id=str(item["id"]),
@@ -256,12 +309,15 @@ def parse_merchant_profile(
     if not isinstance(services, dict):
         raise UCPError(f"Malformed UCP profile for {merchant_host}: missing 'services'")
 
-    raw_keys = data.get("keys") or data.get("signing_keys") or ucp.get("signing_keys") or []
-    signing_keys = tuple(
-        freeze_mapping(k)
-        for k in (raw_keys if isinstance(raw_keys, list) else [])
-        if isinstance(k, dict)
-    )
+    raw_keys = data.get("keys")
+    if raw_keys is None and version <= LEGACY_KEYS_VERSION:
+        raw_keys = data.get("signing_keys") or ucp.get("signing_keys")
+    try:
+        signing_keys = tuple(freeze_mapping(k) for k in parse_jwk_set(raw_keys or []))
+    except JOSEError as exc:
+        raise UCPError(
+            f"Malformed UCP profile for {merchant_host}: invalid keys", reason="profile_malformed"
+        ) from exc
 
     return MerchantProfile(
         host=merchant_host,
@@ -322,22 +378,29 @@ def negotiate_session(
 def build_ucp_profile(
     *,
     version: str = DEFAULT_UCP_VERSION,
-    supported_versions: Sequence[str] | None = None,
     services: Mapping[str, Any],
     capabilities: Mapping[str, Sequence[Mapping[str, Any]]],
     payment_handlers: Mapping[str, Any] | None = None,
     keys: Sequence[Mapping[str, Any]] = (),
+    version_profiles: Mapping[str, str] | None = None,
+    map_order: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, Any]:
-    """Build a `/.well-known/ucp` profile document for a shop."""
+    """Build a UCP 2026-08-25 `/.well-known/ucp` business profile (PROTO-02).
+
+    `services` and `payment_handlers` are required registries and always present.
+    `version_profiles` maps each *older* supported version to its self-contained profile URL
+    (`supported_versions`); `map_order` is the optional preferred key order of registries.
+    """
     ucp_block: dict[str, Any] = {
         "version": version,
         "services": dict(services),
         "capabilities": {k: [dict(item) for item in v] for k, v in capabilities.items()},
+        "payment_handlers": dict(payment_handlers or {}),
     }
-    if supported_versions:
-        ucp_block["supported_versions"] = list(supported_versions)
-    if payment_handlers:
-        ucp_block["payment_handlers"] = dict(payment_handlers)
+    if version_profiles:
+        ucp_block["supported_versions"] = dict(version_profiles)
+    if map_order:
+        ucp_block["map_order"] = {k: list(v) for k, v in map_order.items()}
     doc: dict[str, Any] = {"ucp": ucp_block}
     if keys:
         doc["keys"] = [dict(k) for k in keys]

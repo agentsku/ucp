@@ -34,6 +34,7 @@ from ucp.testing import (
     FakePaymentPort,
     StaticProfileFetcher,
     create_fake_shop,
+    fake_payment,
 )
 from ucp.testing.stores import FakeAuditStore, FakeIdempotencyStore, FakeOutboxStore
 from ucp.transports import mcp, rest
@@ -86,7 +87,9 @@ async def test_end_to_end_mcp_and_rest_server_with_ucp_client() -> None:
             )
             assert chk.data.status == "ready_for_complete"
             completed = await discovered.complete_checkout(
-                chk.data.id, payment={"token": "tok"}, idempotency_key=f"done-{expected_transport}"
+                chk.data.id,
+                payment=fake_payment("tok"),
+                idempotency_key=f"done-{expected_transport}",
             )
             assert completed.data.status == "completed"
 
@@ -145,7 +148,7 @@ async def test_pipeline_limits_auth_idempotency_audit_and_kill_switch() -> None:
         shop.complete_checkout_enabled = False
         with pytest.raises(UCPError) as exc_info:
             await discovered.complete_checkout(
-                c1.data.id, payment={"token": "t"}, idempotency_key="k2"
+                c1.data.id, payment=fake_payment("t"), idempotency_key="k2"
             )
         assert exc_info.value.code == 503
         assert len((await discovered.search_catalog("sneakers")).data) == 1
@@ -345,13 +348,13 @@ async def test_shop_ownership_price_drift_handoff_and_reconciliation() -> None:
     checkout_port.mutate_total_for_test(cid, 99999)
     with pytest.raises(ConflictError, match="changed"):
         await shop.handle_operation(
-            "complete_checkout", {"id": cid, "checkout": {"payment": {}}}, ctx_a
+            "complete_checkout", {"id": cid, "checkout": {"payment": fake_payment()}}, ctx_a
         )
 
     # Restore price; payment times out -> stays complete_in_progress, blocks updates, then reconciles
     checkout_port.mutate_total_for_test(cid, 8900)
     res = await shop.handle_operation(
-        "complete_checkout", {"id": cid, "checkout": {"payment": {}}}, ctx_a
+        "complete_checkout", {"id": cid, "checkout": {"payment": fake_payment()}}, ctx_a
     )
     assert res["status"] == "complete_in_progress"
     with pytest.raises(ConflictError, match="in progress"):
@@ -394,7 +397,7 @@ async def test_outbox_webhook_signing_and_dispatch() -> None:
     )
     await shop.handle_operation(
         "complete_checkout",
-        {"id": chk["id"], "checkout": {"payment": {"token": "tok"}}},
+        {"id": chk["id"], "checkout": {"payment": fake_payment("tok")}},
         ctx,
     )
     assert len(await outbox.pending()) == 1
@@ -437,7 +440,7 @@ async def test_shop_edge_cases_and_transport_errors() -> None:
         ("create_checkout", {}),
         ("get_checkout", {"id": "c1"}),
         ("update_checkout", {"id": "c1"}),
-        ("complete_checkout", {"id": "c1"}),
+        ("complete_checkout", {"id": "c1", "checkout": {"payment": fake_payment()}}),
         ("cancel_checkout", {"id": "c1"}),
         ("get_order", {"id": "o1"}),
         ("unknown_op", {}),
@@ -479,7 +482,7 @@ async def test_shop_edge_cases_and_transport_errors() -> None:
 
     # Pending payment keeps complete_in_progress
     pending = await shop.handle_operation(
-        "complete_checkout", {"id": cid, "checkout": {"payment": {"token": "t"}}}, ctx
+        "complete_checkout", {"id": cid, "checkout": {"payment": fake_payment("t")}}, ctx
     )
     assert pending["status"] == "complete_in_progress"
     still_pending = await shop.reconcile_checkout(cid, ctx)
