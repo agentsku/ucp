@@ -13,12 +13,11 @@ jobs:
     name: Check and build distributions
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v10
         with:
           enable-cache: true
-          python-version-file: .python-version
 
       - name: Install dependencies
         run: uv sync --frozen --all-extras
@@ -64,7 +63,7 @@ jobs:
           /tmp/smoke/bin/python -I -c "import ucp.server, ucp.client, ucp.transports, ucp.testing; print('http ok')"
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
@@ -80,7 +79,7 @@ jobs:
       id-token: write
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist/
