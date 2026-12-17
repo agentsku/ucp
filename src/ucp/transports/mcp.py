@@ -40,7 +40,7 @@ if TYPE_CHECKING:
 MODERN_MCP_VERSION = "2026-07-28"
 LEGACY_MCP_VERSIONS: tuple[str, ...] = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 SUPPORTED_MCP_VERSIONS: tuple[str, ...] = (MODERN_MCP_VERSION, *LEGACY_MCP_VERSIONS)
-_PACKAGE_VERSION = metadata.version("ucp")
+_PACKAGE_VERSION = metadata.version("agentsku-ucp")
 _SERVER_INFO: dict[str, str] = {"name": "ucp", "version": _PACKAGE_VERSION}
 
 

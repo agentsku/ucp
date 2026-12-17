@@ -21,7 +21,8 @@ live in [`ap2`](https://github.com/agentsku/ap2), which depends on `ucp`; `ucp` 
 Requires **Python 3.15+**.
 
 ```bash
-uv add "ucp[http]"      # client, outbound webhooks, and profile fetching need the [http] extra
+uv add "agentsku-ucp[http]"   # imported as `ucp`; the [http] extra is needed for the client,
+                              # outbound webhooks, and profile fetching
 ```
 
 Run the self-contained in-process demo (client + server over the real ASGI pipeline):

@@ -1,5 +1,5 @@
 [project]
-name = "ucp"
+name = "agentsku-ucp"
 version = "0.1.0"
 description = "Python client & server runtime for the Universal Commerce Protocol (UCP 2026-08-25) — MCP & REST transports, RFC 9421 signatures, SSRF-safe discovery, and a pluggable extension registry."
 readme = "README.md"
@@ -56,6 +56,10 @@ dev = [
 [build-system]
 requires = ["uv_build>=0.13,<0.14"]
 build-backend = "uv_build"
+
+[tool.uv.build-backend]
+# Published as `agentsku-ucp` (the `ucp` name on PyPI is taken); imported as `ucp`.
+module-name = "ucp"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
