@@ -491,7 +491,8 @@ async def test_shop_edge_cases_and_transport_errors() -> None:
     # Failed payment in reconciliation transitions to incomplete
     pay_port._records[str((await chk_port.load(cid, ctx)).payment_key)] = {"status": "failed"}
     escalated = await shop.reconcile_checkout(cid, ctx)
-    assert escalated["status"] == "incomplete"
+    # BUG-08: the declined attempt rolls back and is re-offered for another instrument.
+    assert escalated["status"] == "ready_for_complete"
 
     canceled = await shop.handle_operation("cancel_checkout", {"id": cid}, ctx)
     assert canceled["status"] == "canceled"

@@ -22,6 +22,27 @@ class CatalogPort(Protocol):
         """Fetch a single catalog product by ID."""
 
 
+class LocationPort(Protocol):
+    """Read-only discovery of physical locations (`dev.ucp.common.location.*`)."""
+
+    async def search(self, request: dict[str, Any], ctx: RequestContext) -> dict[str, Any]:
+        """Search locations (`LocationSearchRequest` -> `LocationSearchResponse`)."""
+
+    async def lookup(self, request: dict[str, Any], ctx: RequestContext) -> dict[str, Any]:
+        """Look up locations by id (`LocationLookupRequest` -> `LocationLookupResponse`)."""
+
+
+class AskPort(Protocol):
+    """Strictly read-only Q&A (`dev.ucp.common.ask`): it answers; it never acts.
+
+    `ctx.read_only` is always set. The adapter MUST NOT change the state of any resource
+    exposed through another capability, whatever the question asks for.
+    """
+
+    async def ask(self, request: dict[str, Any], ctx: RequestContext) -> dict[str, Any]:
+        """Answer an `AskRequest` with an `AskResponse`."""
+
+
 class CartPort(Protocol):
     """Scope every cart read and mutation to ctx.principal, recorded at creation."""
 
@@ -207,6 +228,7 @@ class RateLimiter(Protocol):
 
 
 __all__ = [
+    "AskPort",
     "AuditEntry",
     "AuditStore",
     "CartPort",
@@ -215,6 +237,7 @@ __all__ = [
     "CheckoutRecord",
     "IdempotencyRecord",
     "IdempotencyStore",
+    "LocationPort",
     "OrderPort",
     "OutboxEvent",
     "OutboxStore",

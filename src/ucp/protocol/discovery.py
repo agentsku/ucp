@@ -39,6 +39,12 @@ def namespace_authority_ok(name: str, schema_url: str) -> bool:
     return name == prefix or name.startswith(prefix + ".")
 
 
+_FLAT_SCHEMAS: dict[str, tuple[str, str]] = {
+    "dev.ucp.common.location.search": ("common/location/search", "common/location_search.json"),
+    "dev.ucp.common.location.lookup": ("common/location/lookup", "common/location_lookup.json"),
+}
+
+
 def canonical_entity_urls(name: str, version: str) -> dict[str, str]:
     """`spec`/`schema` URLs published at ucp.dev for a `dev.ucp.*` capability or extension.
 
@@ -47,6 +53,11 @@ def canonical_entity_urls(name: str, version: str) -> dict[str, str]:
     """
     if not name.startswith(UCP_AUTHORITY + "."):
         raise ValueError(f"{name} is not in the dev.ucp namespace; declare its schema URL")
+    if name in _FLAT_SCHEMAS:  # published as one flat file per capability
+        return {
+            "spec": f"https://ucp.dev/{version}/specification/{_FLAT_SCHEMAS[name][0]}",
+            "schema": f"https://ucp.dev/{version}/schemas/{_FLAT_SCHEMAS[name][1]}",
+        }
     path = "/".join(name.removeprefix(UCP_AUTHORITY + ".").split("."))
     spec_path = path.replace("_", "-")
     return {

@@ -52,6 +52,8 @@ async def _post_webhook(
     from ucp.client.profile_fetcher import check_transport
 
     check_transport(http, url)
+    # SEC-18: no redirects (a 3xx is a failed delivery, never followed) and the response body
+    # is never read, so a hostile receiver cannot stream an unbounded reply into memory.
     async with (
         asyncio.timeout(10),
         http.stream("POST", url, content=body, headers=headers, follow_redirects=False) as resp,
@@ -105,8 +107,16 @@ async def dispatch_outbox(
     max_retries: int = 2,
     backoff_base: float = 0.1,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    concurrency: int = 4,
+    batch_size: int = 50,
 ) -> int:
-    """Deliver pending outbox webhook events with SSRF checks, RFC 9421 signing, and retries."""
+    """Deliver pending outbox webhook events with SSRF checks, RFC 9421 signing, and retries.
+
+    At most `concurrency` deliveries run at once (SEC-18), so one slow receiver cannot stall
+    the batch and a large backlog cannot open unbounded connections.
+    """
+    if concurrency < 1:
+        raise ValueError("concurrency must be at least 1")
     if http is None:
         from ucp.client.profile_fetcher import make_guarded_client
 
@@ -120,26 +130,36 @@ async def dispatch_outbox(
                 max_attempts=max_attempts,
                 backoff_base=backoff_base,
                 sleep=sleep,
+                concurrency=concurrency,
+                batch_size=batch_size,
             )
     clk = clock or SystemClock()
     policy = SafeHTTPSHostPolicy()
-    sent_count = 0
-    for event in await outbox.pending():
-        if await _deliver_outbox_event(
-            event,
-            http=http,
-            signer=signer,
-            clk=clk,
-            policy=policy,
-            max_retries=max_retries,
-            backoff_base=backoff_base,
-            sleep=sleep,
-        ):
+    gate = asyncio.Semaphore(concurrency)
+    sent: list[str] = []
+
+    async def deliver(event: OutboxEvent) -> None:
+        async with gate:
+            ok = await _deliver_outbox_event(
+                event,
+                http=http,
+                signer=signer,
+                clk=clk,
+                policy=policy,
+                max_retries=max_retries,
+                backoff_base=backoff_base,
+                sleep=sleep,
+            )
+        if ok:
             await outbox.mark_sent(event.event_id)
-            sent_count += 1
+            sent.append(event.event_id)
         else:
             await outbox.mark_failed(event_id=event.event_id, max_attempts=max_attempts)
-    return sent_count
+
+    async with asyncio.TaskGroup() as tasks:
+        for event in await outbox.pending(limit=batch_size):
+            tasks.create_task(deliver(event))
+    return len(sent)
 
 
 class SlidingWindowRateLimiter:

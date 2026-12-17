@@ -23,6 +23,7 @@ from ucp.protocol.models import (
 
 DEFAULT_UCP_VERSION = "2026-08-25"
 SHOPPING_SERVICE = "dev.ucp.shopping"
+COMMON_SERVICE = "dev.ucp.common"
 
 _MESSAGE = TypeAdapter(ucp_models.Message)
 _PRODUCT = TypeAdapter(

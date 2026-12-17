@@ -98,6 +98,20 @@ def validate_https_endpoint(
     )
 
 
+def webhook_matches_caller(webhook_url: str, caller_profile_url: str) -> bool:
+    """SEC-08: an order webhook must be hosted by the authenticated caller itself.
+
+    The webhook host must equal the caller profile's host or be a subdomain of it, so a caller
+    cannot make the business POST signed order events to a third party.
+    """
+    try:
+        target = (urlsplit(webhook_url).hostname or "").rstrip(".").lower()
+        caller = (urlsplit(caller_profile_url).hostname or "").rstrip(".").lower()
+    except ValueError:
+        return False
+    return bool(target and caller) and (target == caller or target.endswith("." + caller))
+
+
 class HostPolicy(Protocol):
     """Authorizes merchant hosts and discovered UCP service endpoints."""
 

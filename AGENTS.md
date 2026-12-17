@@ -9,6 +9,7 @@ AP2 (`v0.2`) lives in the separate [`ap2`](https://github.com/agentsku/ap2) repo
 - `ucp` **must never import `ap2`** (or any other extension package). Extensions depend on `ucp`, never the reverse.
 - Maintain zero application coupling: no hardcoded store logic, currencies, or storefront rules.
 - `MerchantApp` (`server/app.py`) is the merchant entry point: an ASGI 3.0 callable whose REST (`transports/rest.py`) and MCP (`transports/mcp.py`) routes feed the same `RequestPipeline` middleware chain (`server/middleware.py`) and `Shop` facade. Add a security gate as a new middleware, not as a branch in an existing one.
+- Operation → capability → port mapping lives only in `protocol/operations.py` (`OPERATION_CAPABILITIES`, `OPERATION_PORTS`); `READ_ONLY_OPERATIONS` (Location, Ask) run with `ctx.read_only=True` and must never change state.
 - In-memory stores are test doubles in `ucp.testing`; production code never defaults to them. Missing persistence fails closed (`503`).
 
 ## 2. Extension Registry (Open/Closed)

@@ -37,7 +37,12 @@ from ucp.protocol.models import (
     PaymentHandler,
     Variant,
 )
-from ucp.protocol.policy import AllowlistHostPolicy, HostPolicy, SafeHTTPSHostPolicy
+from ucp.protocol.policy import (
+    AllowlistHostPolicy,
+    HostPolicy,
+    SafeHTTPSHostPolicy,
+    webhook_matches_caller,
+)
 from ucp.protocol.signatures import (
     ReplayCache,
     SignatureError,
@@ -106,4 +111,5 @@ __all__ = [
     "verify_order_webhook",
     "verify_request",
     "verify_totals_unchanged",
+    "webhook_matches_caller",
 ]

@@ -25,11 +25,13 @@ from ucp.server.extensions import CheckoutExtension
 from ucp.server.middleware import Middleware
 from ucp.server.pipeline import PipelineConfig, RequestPipeline
 from ucp.server.ports import (
+    AskPort,
     AuditStore,
     CartPort,
     CatalogPort,
     CheckoutPort,
     IdempotencyStore,
+    LocationPort,
     OrderPort,
     OutboxStore,
     PaymentPort,
@@ -52,6 +54,8 @@ _CAPABILITY_HANDLERS: Mapping[str, tuple[str, ...]] = frozendict(
         "catalog": ("search_catalog", "lookup_catalog", "get_product"),
         "cart": ("create_cart", "get_cart", "update_cart", "cancel_cart"),
         "order": ("get_order", "put_order", "order_permalink"),
+        "location": ("search_locations", "lookup_locations"),
+        "ask": ("ask_business",),
     }
 )
 
@@ -101,8 +105,33 @@ class _OrderHandlers:
         return await self._fns["get_order"](order_id, ctx)
 
 
+class _LocationHandlers:
+    def __init__(self, fns: Mapping[str, AsyncHandler]) -> None:
+        self._fns = fns
+
+    async def search(self, request: Doc, ctx: RequestContext) -> Doc:
+        return await self._fns["search_locations"](request, ctx)
+
+    async def lookup(self, request: Doc, ctx: RequestContext) -> Doc:
+        return await self._fns["lookup_locations"](request, ctx)
+
+
+class _AskHandlers:
+    def __init__(self, fns: Mapping[str, AsyncHandler]) -> None:
+        self._fns = fns
+
+    async def ask(self, request: Doc, ctx: RequestContext) -> Doc:
+        return await self._fns["ask_business"](request, ctx)
+
+
 _ADAPTERS: Mapping[str, Callable[[Mapping[str, Callable[..., Any]]], Any]] = frozendict(
-    {"catalog": _CatalogHandlers, "cart": _CartHandlers, "order": _OrderHandlers}
+    {
+        "catalog": _CatalogHandlers,
+        "cart": _CartHandlers,
+        "order": _OrderHandlers,
+        "location": _LocationHandlers,
+        "ask": _AskHandlers,
+    }
 )
 
 
@@ -132,11 +161,14 @@ class MerchantApp:
         cart: CartPort | None = None,
         checkout: CheckoutPort | None = None,
         order: OrderPort | None = None,
+        location: LocationPort | None = None,
+        ask: AskPort | None = None,
         payment: PaymentPort | None = None,
         outbox: OutboxStore | None = None,
         profile: Mapping[str, Any] | None = None,
         supported_versions: Sequence[str] = (DEFAULT_UCP_VERSION,),
         version_profiles: Mapping[str, str] | None = None,
+        embedded_delegate: Sequence[str] | None = None,
         handoff_base_url: str | None = None,
         rest_prefix: str | None = "/ucp",
         mcp_path: str | None = "/mcp",
@@ -144,7 +176,13 @@ class MerchantApp:
         clock: Clock | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
-        self._ports: dict[str, Any] = {"catalog": catalog, "cart": cart, "order": order}
+        self._ports: dict[str, Any] = {
+            "catalog": catalog,
+            "cart": cart,
+            "order": order,
+            "location": location,
+            "ask": ask,
+        }
         self._handlers: dict[str, Callable[..., Any]] = {}
         self._shop_kwargs: dict[str, Any] = {
             "checkout": checkout,
@@ -154,6 +192,7 @@ class MerchantApp:
             "profile": profile,
             "supported_versions": supported_versions,
             "version_profiles": version_profiles,
+            "embedded_delegate": embedded_delegate,
             "extensions": extensions,
             "handoff_base_url": handoff_base_url,
             "clock": clock,
@@ -225,6 +264,18 @@ class MerchantApp:
     def order_permalink[F: Callable[..., str]](self, fn: F) -> F:
         """`(order_id: str, ctx) -> str`; the merchant URL of an order."""
         return self._register("order_permalink", fn)
+
+    def search_locations[F: AsyncHandler](self, fn: F) -> F:
+        """`async (request: dict, ctx) -> dict`; read-only (`ctx.read_only` is set)."""
+        return self._register("search_locations", fn)
+
+    def lookup_locations[F: AsyncHandler](self, fn: F) -> F:
+        """`async (request: dict, ctx) -> dict`; read-only (`ctx.read_only` is set)."""
+        return self._register("lookup_locations", fn)
+
+    def ask_business[F: AsyncHandler](self, fn: F) -> F:
+        """`async (request: dict, ctx) -> dict`. Ask answers; it MUST NOT change any state."""
+        return self._register("ask_business", fn)
 
     # -- Build & serve ----------------------------------------------------------------------
 

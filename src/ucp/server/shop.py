@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -10,7 +11,7 @@ from ucp_sdk.models import Order as WireOrder
 
 from ucp.core.clock import Clock, SystemClock
 from ucp.core.context import RequestContext
-from ucp.core.errors import ConflictError, UCPError
+from ucp.core.errors import ConflictError, IllegalTransitionError, UCPError
 from ucp.core.ids import new_id
 from ucp.jose import Signer, published_jwks
 from ucp.protocol.checkout import (
@@ -26,16 +27,18 @@ from ucp.protocol.discovery import (
     canonical_entity_urls,
     namespace_authority_ok,
 )
-from ucp.protocol.operations import validate_patch
-from ucp.protocol.versions import DEFAULT_UCP_VERSION, SHOPPING_SERVICE
+from ucp.protocol.operations import validate_patch, validate_read
+from ucp.protocol.versions import COMMON_SERVICE, DEFAULT_UCP_VERSION, SHOPPING_SERVICE
 from ucp.server.extensions import Authorizer, CheckoutExtension
 from ucp.server.ports import (
+    AskPort,
     AuditStore,
     CartPort,
     CatalogPort,
     CheckoutPort,
     CheckoutRecord,
     IdempotencyStore,
+    LocationPort,
     OrderPort,
     OutboxEvent,
     OutboxStore,
@@ -43,6 +46,7 @@ from ucp.server.ports import (
     ProfileFetcher,
     RateLimiter,
 )
+from ucp.transports.embedded import delegation_method, embedded_service_entry
 
 if TYPE_CHECKING:
     from ucp.server.pipeline import PipelineConfig, RequestPipeline
@@ -106,6 +110,8 @@ class MerchantServer:
         cart: CartPort | None = None,
         checkout: CheckoutPort | None = None,
         order: OrderPort | None = None,
+        location: LocationPort | None = None,
+        ask: AskPort | None = None,
         payment: PaymentPort | None = None,
         signer: Signer | None = None,
         keys: Signer | None = None,
@@ -116,6 +122,7 @@ class MerchantServer:
         complete_checkout_enabled: bool = True,
         handoff_base_url: str | None = None,
         version_profiles: Mapping[str, str] | None = None,
+        embedded_delegate: Sequence[str] | None = None,
     ) -> None:
         resolved_keys = signer if signer is not None else keys
         self._base_profile = dict(profile) if profile is not None else {}
@@ -123,6 +130,8 @@ class MerchantServer:
         self.cart = cart
         self.checkout = checkout
         self.order = order
+        self.location = location
+        self.ask = ask
         self.payment = payment
         self.keys: Signer | None = resolved_keys
         self.outbox = outbox
@@ -138,6 +147,11 @@ class MerchantServer:
         self.complete_checkout_enabled = complete_checkout_enabled
         self.handoff_base_url = handoff_base_url
         self.version_profiles = dict(version_profiles or {})
+        # None: no embedded checkout. A sequence (possibly empty): ECP offered, with the
+        # delegations each checkout session allows in `config.delegate` (PROTO-15).
+        self.embedded_delegate = None if embedded_delegate is None else tuple(embedded_delegate)
+        for name in self.embedded_delegate or ():
+            delegation_method(name)
         self._extension_urls = {ext.name: _extension_urls(ext) for ext in extensions}
 
     @property
@@ -211,6 +225,9 @@ class MerchantServer:
             ("dev.ucp.shopping.cart", self.cart),
             ("dev.ucp.shopping.checkout", self.checkout),
             ("dev.ucp.shopping.order", self.order),
+            ("dev.ucp.common.location.search", self.location),
+            ("dev.ucp.common.location.lookup", self.location),
+            ("dev.ucp.common.ask", self.ask),
         ):
             if port is not None:
                 caps[name] = [
@@ -258,7 +275,15 @@ class MerchantServer:
                             "endpoint": rest_endpoint,
                         }
                     )
+            if self.embedded_delegate is not None:
+                entries += [embedded_service_entry(v) for v in self.supported_versions]
             services[SHOPPING_SERVICE] = entries
+            if self.location is not None or self.ask is not None:
+                # Location and Ask are bound to the dev.ucp.common service (same endpoints).
+                services[COMMON_SERVICE] = [
+                    {**e, "schema": e["schema"].replace("/services/shopping/", "/services/common/")}
+                    for e in entries
+                ]
 
         jwks = published_jwks(self.keys) if self.keys is not None else []
         return build_ucp_profile(
@@ -291,6 +316,14 @@ class MerchantServer:
         if root == CHECKOUT:  # checkout responses must name the payment handlers on offer
             handlers = (self._base_profile.get("ucp") or {}).get("payment_handlers") or {}
             block.setdefault("payment_handlers", dict(handlers))
+            if self.embedded_delegate is not None:  # per-session ECP availability (MUST)
+                block["services"] = {
+                    SHOPPING_SERVICE: [
+                        embedded_service_entry(
+                            ctx.protocol_version, delegate=self.embedded_delegate
+                        )
+                    ]
+                }
         return {**block, "version": ctx.protocol_version, "capabilities": relevant}
 
     def extension_fields(self) -> frozenset[str]:
@@ -345,6 +378,20 @@ class MerchantServer:
             case "get_order":
                 return await _require_port(self.order, "Order").get(str(payload["id"]), ctx)
 
+            # Read-only by contract: ports get `ctx.read_only` and must not change state.
+            case "search_locations":
+                return await _require_port(self.location, "Location").search(
+                    validate_read(operation, payload), replace(ctx, read_only=True)
+                )
+            case "lookup_locations":
+                return await _require_port(self.location, "Location").lookup(
+                    validate_read(operation, payload), replace(ctx, read_only=True)
+                )
+            case "ask_business":
+                return await _require_port(self.ask, "Ask").ask(
+                    validate_read(operation, payload), replace(ctx, read_only=True)
+                )
+
             case _:
                 raise UCPError(
                     f"Unknown UCP operation: {operation!r}", code=404, reason="unknown_operation"
@@ -370,6 +417,10 @@ class MerchantServer:
         existing = record.snapshot
         if operation == "get_checkout":
             return existing
+        if operation == "complete_checkout" and existing["status"] == "complete_in_progress":
+            # BUG-08: a retry after a gateway timeout resolves the recorded attempt through
+            # the provider instead of deadlocking on "not ready" (and never charges twice).
+            return await self.reconcile_checkout(cid, ctx)
         guard_checkout_mutable(existing["status"])
         version = existing["version"]
         patch = (
@@ -488,10 +539,10 @@ class MerchantServer:
             return pending.snapshot
         except UCPError as exc:
             if exc.code in (400, 402):
-                await self._transition(port, pending, "incomplete")
+                await self._decline(port, pending)
             raise
         if result.get("status") in ("failed", "declined"):
-            await self._transition(port, pending, "incomplete")
+            await self._decline(port, pending)
             raise UCPError("Payment declined", code=402, reason="payment_declined")
         if result.get("status") != "authorized":
             return pending.snapshot
@@ -530,6 +581,25 @@ class MerchantServer:
         )
         await port.save(record, expected_version=version)
         return snapshot
+
+    async def _decline(self, port: CheckoutPort, record: CheckoutRecord) -> dict[str, Any]:
+        """Roll a declined attempt back to `incomplete`, then re-price and re-seal it (BUG-08).
+
+        The fresh offer carries new extension seals (for AP2 a new `merchant_authorization` and
+        nonce), so the buyer can retry with another instrument without an extra update, and the
+        consumed mandate can never be replayed. If re-pricing fails the checkout stays
+        `incomplete`.
+        """
+        rolled = await self._transition(port, record, "incomplete")
+        try:
+            snapshot = await port.price({}, rolled.owner, rolled.snapshot)
+            transition(rolled.snapshot["status"], snapshot["status"])
+            return await self._offer(
+                port, snapshot, rolled.owner, rolled.locked, rolled.snapshot["version"]
+            )
+        except UCPError, IllegalTransitionError:
+            logging.getLogger(__name__).warning("Could not re-offer a declined checkout")
+            return rolled.snapshot
 
     async def _transition(
         self, port: CheckoutPort, record: CheckoutRecord, status: str
@@ -612,7 +682,7 @@ class MerchantServer:
         if status == "authorized":
             return await self._finish(port, record)
         if status in ("failed", "declined"):
-            return (await self._transition(port, record, "incomplete")).snapshot
+            return await self._decline(port, record)
         return record.snapshot
 
 

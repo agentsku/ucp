@@ -30,8 +30,14 @@ from ucp.core.ids import new_trace_id, sha256_bytes
 from ucp.jose import JOSEError, jcs
 from ucp.protocol.checkout import extract_checkout_total
 from ucp.protocol.discovery import negotiate
-from ucp.protocol.operations import ID_REQUIRED, IDEMPOTENT_OPERATIONS, ROUTES, validate_patch
-from ucp.protocol.policy import SafeHTTPSHostPolicy, clean_url
+from ucp.protocol.operations import (
+    ID_REQUIRED,
+    IDEMPOTENT_OPERATIONS,
+    OPERATION_CAPABILITIES,
+    ROUTES,
+    validate_patch,
+)
+from ucp.protocol.policy import SafeHTTPSHostPolicy, clean_url, webhook_matches_caller
 from ucp.protocol.signatures import (
     MUTATING_METHODS,
     ReplayCache,
@@ -46,15 +52,6 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger("ucp.server")
 _WEBHOOK_POLICY = SafeHTTPSHostPolicy()
-
-OPERATION_CAPABILITIES: Mapping[str, str] = frozendict(
-    {
-        op: "dev.ucp.shopping."
-        + ("catalog" if op.endswith("_catalog") or op == "get_product" else op.rsplit("_", 1)[1])
-        for op in ROUTES
-    }
-)
-"""The UCP capability every operation belongs to (checked by `capability_gate`, SEC-07)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,6 +337,12 @@ def negotiate_capabilities(shop: Shop, *, tenant: str, locale: str) -> Middlewar
                 webhook = config["webhook_url"]
                 clean_url(webhook)
                 _WEBHOOK_POLICY.validate_merchant_host(webhook)
+                if not webhook_matches_caller(webhook, call.caller):
+                    raise UCPError(
+                        "Order webhook must be hosted by the calling platform",
+                        code=400,
+                        reason="invalid_profile",
+                    )
         call.ctx = RequestContext(
             caller_profile_url=call.caller,
             caller_key_id=call.key_id,

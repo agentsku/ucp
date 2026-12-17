@@ -20,6 +20,8 @@ class RequestContext:
     trace_id: str = ""
 
     webhook_url: str | None = None
+    read_only: bool = False
+    """Set for operations that must not change state (Ask, Location); adapters must honor it."""
 
     def supports(self, capability: str) -> bool:
         """True if `capability` was negotiated with the caller for this request."""

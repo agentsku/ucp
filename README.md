@@ -91,6 +91,27 @@ operations fail closed with `503`. In-memory stores are test doubles in `ucp.tes
   dropped during discovery and negotiation. Extensions outside `dev.ucp.*` must declare a
   `schema` on their own origin.
 
+**Location, Ask and embedded checkout.** Pass `location=` / `ask=` ports (or use the
+`@app.search_locations`, `@app.lookup_locations`, `@app.ask_business` decorators) to serve the
+read-only `dev.ucp.common.location.search` / `.lookup` and `dev.ucp.common.ask` capabilities
+under the `dev.ucp.common` service. Their handlers receive `ctx.read_only=True`: Ask answers,
+it never acts. `embedded_delegate=["payment.credential", ...]` offers the Embedded Checkout
+Protocol: the profile advertises the `embedded` transport and every checkout response carries
+the session's `config.delegate`. `ucp.transports.embedded` has the pure helpers for both sides
+(`parse_launch`, `launch_url`, `origin_matches`, `frame_ancestors`, `check_message`).
+
+**Payments and webhooks.**
+
+- A completion retried while the checkout is `complete_in_progress` (for example after a
+  gateway timeout) reconciles the recorded attempt through `PaymentPort.status` instead of
+  failing with `409`; nothing is charged twice.
+- A declined payment rolls the checkout back and re-offers it: it is re-priced and re-sealed (for
+  AP2 a new nonce and `merchant_authorization`), so the buyer can retry with another instrument
+  and the spent mandate is useless. If re-pricing fails the checkout stays `incomplete`.
+- An order `webhook_url` must be on the caller's own host (or a subdomain). `dispatch_outbox`
+  delivers through the SSRF-guarded client, never follows redirects, never reads response
+  bodies, and runs at most `concurrency` deliveries at once.
+
 `MerchantServer` (`Shop`) + `RequestPipeline` + `rest.create_app` / `mcp.create_app` remain
 available for custom assembly.
 

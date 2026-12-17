@@ -12,7 +12,7 @@ import httpx2
 from ucp.core.errors import UCPError
 from ucp.core.ids import new_trace_id
 from ucp.jose import json_compact, json_strict
-from ucp.protocol.operations import ROUTES, input_schema
+from ucp.protocol.operations import OPERATION_PORTS, ROUTES, input_schema
 from ucp.protocol.policy import normalize_authority
 from ucp.protocol.signatures import agent_header
 from ucp.transports._asgi import (
@@ -236,8 +236,7 @@ class MCPBinding:
         self.schemas = {
             name: input_schema(name, extension_fields=pipe.shop.extension_fields())
             for name in ROUTES
-            if getattr(pipe.shop, "catalog" if name == "get_product" else name.rsplit("_", 1)[1])
-            is not None
+            if getattr(pipe.shop, OPERATION_PORTS[name], None) is not None
         }
 
     def _discover_result(self) -> dict[str, Any]:

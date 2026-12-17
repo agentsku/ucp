@@ -13,6 +13,7 @@ from ucp.server.pipeline import (
     extract_agent_profile_url,
 )
 from ucp.server.ports import (
+    AskPort,
     AuditEntry,
     AuditStore,
     CartPort,
@@ -21,6 +22,7 @@ from ucp.server.ports import (
     CheckoutRecord,
     IdempotencyRecord,
     IdempotencyStore,
+    LocationPort,
     OrderPort,
     OutboxEvent,
     OutboxStore,
@@ -38,6 +40,7 @@ from ucp.server.stores import (
 __all__ = [
     "IDEMPOTENT_OPERATIONS",
     "OPERATION_CAPABILITIES",
+    "AskPort",
     "AuditEntry",
     "AuditStore",
     "Authorizer",
@@ -52,6 +55,7 @@ __all__ = [
     "IdempotencyStore",
     "KeyRing",
     "LocalSigner",
+    "LocationPort",
     "MerchantApp",
     "MerchantServer",
     "Middleware",

@@ -117,9 +117,8 @@ def input_schema(
     properties: dict[str, Any] = {"meta": {"type": "object"}}
     definitions = {}
     if body_key:
-        properties[body_key] = (
-            _PATCHES[operation].model_json_schema() if operation in _PATCHES else {"type": "object"}
-        )
+        model = _PATCHES.get(operation) or _READ_REQUESTS.get(operation)
+        properties[body_key] = model.model_json_schema() if model else {"type": "object"}
         definitions = properties[body_key].pop("$defs", {})
         if operation in EXTENSIBLE_OPERATIONS:
             for name in sorted(extension_fields):
@@ -149,8 +148,69 @@ ROUTES: frozendict[str, tuple[str, str, str | None]] = frozendict(
         "complete_checkout": ("POST", "/checkout-sessions/{id}/complete", "checkout"),
         "cancel_checkout": ("POST", "/checkout-sessions/{id}/cancel", None),
         "get_order": ("GET", "/orders/{id}", None),
+        # dev.ucp.common service: read-only discovery and Q&A (PROTO-14).
+        "search_locations": ("POST", "/locations/search", "location"),
+        "lookup_locations": ("POST", "/locations/lookup", "location"),
+        "ask_business": ("POST", "/ask", "ask"),
     }
 )
+
+OPERATION_CAPABILITIES: frozendict[str, str] = frozendict(
+    {
+        "search_catalog": "dev.ucp.shopping.catalog",
+        "lookup_catalog": "dev.ucp.shopping.catalog",
+        "get_product": "dev.ucp.shopping.catalog",
+        "create_cart": "dev.ucp.shopping.cart",
+        "get_cart": "dev.ucp.shopping.cart",
+        "update_cart": "dev.ucp.shopping.cart",
+        "cancel_cart": "dev.ucp.shopping.cart",
+        "create_checkout": "dev.ucp.shopping.checkout",
+        "get_checkout": "dev.ucp.shopping.checkout",
+        "update_checkout": "dev.ucp.shopping.checkout",
+        "complete_checkout": "dev.ucp.shopping.checkout",
+        "cancel_checkout": "dev.ucp.shopping.checkout",
+        "get_order": "dev.ucp.shopping.order",
+        "search_locations": "dev.ucp.common.location.search",
+        "lookup_locations": "dev.ucp.common.location.lookup",
+        "ask_business": "dev.ucp.common.ask",
+    }
+)
+"""The UCP capability every operation belongs to (the capability gate checks it, SEC-07)."""
+
+_PORT_BY_CAPABILITY = {
+    "dev.ucp.shopping.catalog": "catalog",
+    "dev.ucp.shopping.cart": "cart",
+    "dev.ucp.shopping.checkout": "checkout",
+    "dev.ucp.shopping.order": "order",
+    "dev.ucp.common.location.search": "location",
+    "dev.ucp.common.location.lookup": "location",
+    "dev.ucp.common.ask": "ask",
+}
+OPERATION_PORTS: frozendict[str, str] = frozendict(
+    {op: _PORT_BY_CAPABILITY[cap] for op, cap in OPERATION_CAPABILITIES.items()}
+)
+"""The `Shop` port attribute that serves each operation."""
+
+READ_ONLY_OPERATIONS = frozenset({"ask_business", "search_locations", "lookup_locations"})
+"""Operations that must never change state (`ask` "answers; it does not act")."""
+
+_READ_REQUESTS: dict[str, type[BaseModel]] = {
+    "search_locations": ucp_models.LocationSearchRequest,
+    "lookup_locations": ucp_models.LocationLookupRequest,
+    "ask_business": ucp_models.AskRequest,
+}
+
+
+def validate_read(operation: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate a Location or Ask request body against its official model."""
+    body = payload.get(ROUTES[operation][2] or "", {})
+    if not isinstance(body, dict):
+        raise UCPError("Request body must be an object", code=400, reason="invalid_request")
+    try:
+        _READ_REQUESTS[operation].model_validate_json(json_compact(body), strict=True)
+    except ValidationError as exc:
+        raise UCPError("Invalid request fields", code=400, reason="invalid_request") from exc
+    return body
 
 
 IDEMPOTENT_OPERATIONS = frozenset(

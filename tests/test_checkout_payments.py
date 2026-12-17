@@ -29,9 +29,16 @@ async def test_timeout_stays_pending_then_reconciles_to_completed() -> None:
     pending = await _complete(shop, created["id"])
     assert pending["status"] == "complete_in_progress"
     with pytest.raises(UCPError):  # in-progress checkouts are immutable
-        await _complete(shop, created["id"])
-    completed = await shop.reconcile_checkout(created["id"])
+        await shop.handle_operation(
+            "update_checkout", {"id": created["id"], "checkout": {"buyer": {}}}, CTX
+        )
+    # BUG-08: retrying the completion reconciles the recorded attempt instead of deadlocking,
+    # and charges nothing new.
+    assert isinstance(shop.payment, FakePaymentPort)
+    attempts = dict(shop.payment._records)
+    completed = await _complete(shop, created["id"])
     assert completed["status"] == "completed" and completed["order"]["id"]
+    assert shop.payment._records == attempts
     assert await shop.reconcile_checkout(created["id"]) == completed  # idempotent
 
 
@@ -44,7 +51,10 @@ async def test_pending_provider_and_reconcile_outcomes() -> None:
     assert isinstance(shop.payment, FakePaymentPort) and shop.checkout is not None
     record = await shop.checkout.load(created["id"], CTX)
     shop.payment._records[record.payment_key or ""] = {"status": "declined"}
-    assert (await shop.reconcile_checkout(created["id"]))["status"] == "incomplete"
+    reoffered = await shop.reconcile_checkout(created["id"])
+    assert reoffered["status"] == "ready_for_complete"  # re-priced for another instrument
+    assert reoffered["version"] > record.snapshot["version"]
+    assert (await shop.checkout.load(created["id"], CTX)).payment_key is None
 
     other = await _create(shop)
     await _complete(shop, other["id"])
@@ -65,6 +75,30 @@ async def test_declines_roll_back_to_incomplete(mode: str) -> None:
     with pytest.raises(UCPError) as err:
         await _complete(shop, created["id"])
     assert err.value.http_status == 402
+    current = await shop.handle_operation("get_checkout", {"id": created["id"]}, CTX)
+    # BUG-08: rolled back and re-offered, so the buyer can retry without an extra update.
+    assert current["status"] == "ready_for_complete"
+    assert current["version"] > created["version"]
+    with pytest.raises(UCPError) as again:
+        await _complete(shop, created["id"])
+    assert again.value.http_status == 402
+
+
+async def test_a_declined_checkout_that_cannot_be_repriced_stays_incomplete() -> None:
+    class SoldOut(FakePaymentPort):
+        async def authorize(self, checkout, instrument, key):
+            return {"key": key, "status": "declined"}
+
+    shop = create_fake_shop(payment=SoldOut())
+    created = await _create(shop)
+    assert shop.checkout is not None
+
+    async def gone(data, ctx, previous=None):
+        raise UCPError("Item is out of stock", code=409, reason="out_of_stock")
+
+    shop.checkout.price = gone  # ty: ignore[invalid-assignment]
+    with pytest.raises(UCPError):
+        await _complete(shop, created["id"])
     current = await shop.handle_operation("get_checkout", {"id": created["id"]}, CTX)
     assert current["status"] == "incomplete"
     with pytest.raises(ConflictError, match="not ready"):
