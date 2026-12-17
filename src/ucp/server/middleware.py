@@ -11,6 +11,7 @@ import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import http_sf
 from pydantic import ValidationError
@@ -237,7 +238,9 @@ def rate_limit(limiter: RateLimiter) -> Middleware:
     """Per-caller request budget (attached only when a `RateLimiter` is configured)."""
 
     async def middleware(call: Call, nxt: Handler) -> PipelineResponse:
-        if not await limiter.allow(call.caller):
+        # SEC-02: budget per caller *host*, so rotating profile paths cannot mint fresh buckets.
+        host = urlsplit(call.profile_url).hostname if call.profile_url else None
+        if not await limiter.allow(host or call.caller):
             raise RateLimitError()
         return await nxt(call)
 

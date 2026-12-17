@@ -369,7 +369,7 @@ async def test_profile_fetcher_error_branches() -> None:
 
 
 async def test_commerce_client_circuit_breaker_and_shop_reconcile_edges() -> None:
-    from ucp.client import CommerceClient
+    from ucp.client import UCPClient
     from ucp.protocol import AgentProfile, AllowlistHostPolicy
     from ucp.server import Shop
     from ucp.testing import create_fake_shop
@@ -384,12 +384,18 @@ async def test_commerce_client_circuit_breaker_and_shop_reconcile_edges() -> Non
 
     async with (
         httpx2.AsyncClient(transport=httpx2.MockTransport(fail_handler)) as http,
-        CommerceClient(policy=policy, agent=agent, http=http, circuit_breaker=breaker) as cc,
+        UCPClient(
+            agent_profile_url=agent.profile_url,
+            policy=policy,
+            agent=agent,
+            http=http,
+            circuit_breaker=breaker,
+        ) as cc,
     ):
         with pytest.raises(UCPError):
-            await cc.discover("shop.example")
+            await cc.profile("shop.example")
         with pytest.raises(CircuitOpenError):
-            await cc.discover("shop.example")
+            await cc.profile("shop.example")
 
     # Shop reconcile when status is not complete_in_progress is a no-op
     shop = create_fake_shop(with_payment=True)

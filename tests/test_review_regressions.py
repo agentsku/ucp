@@ -323,9 +323,11 @@ async def test_encoded_order_id_is_signed_and_routed_once():
     app = rest.create_app(shop, pipeline=RequestPipeline(shop, profile_fetcher=profiles))
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as http:
         client = UCPClient(agent_profile_url=agent.profile_url, http=http, signer=agent.key)
-        assert (await client.raw.call_tool("shop.example", "get_order", {"id": oid}))["id"] == oid
+        assert (await (await client.connect("shop.example")).call_tool("get_order", {"id": oid}))[
+            "id"
+        ] == oid
         with pytest.raises(UCPError) as error:
-            await client.raw.get_order("shop.example", "unknown")
+            await (await client.connect("shop.example")).get_order("unknown")
         assert error.value.messages and error.value.http_status == 404
         other = UCPClient(
             agent_profile_url=agent.profile_url,
@@ -333,11 +335,11 @@ async def test_encoded_order_id_is_signed_and_routed_once():
             signer=LocalSigner.generate(kid=agent.key.kid),
         )
         with pytest.raises(UCPError) as error:
-            await other.raw.get_order("shop.example", oid)
+            await (await other.connect("shop.example")).get_order(oid)
         assert error.value.http_status == 401
         for unsafe in ("../checkout-sessions/c1/cancel", "a/b", "..", "a\\b", "a\x00b"):
             with pytest.raises(UCPError, match="safe 'id'"):
-                await client.raw.get_order("shop.example", unsafe)
+                await (await client.connect("shop.example")).get_order(unsafe)
 
 
 async def test_breaker_timeout_and_cancellation():

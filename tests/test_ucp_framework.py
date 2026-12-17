@@ -3,7 +3,7 @@ import json
 import httpx2
 import pytest
 
-from ucp.client import CommerceClient
+from ucp.client import UCPClient
 from ucp.protocol import AgentProfile, AllowlistHostPolicy, UCPError
 from ucp.testing import fake_payment
 from ucp.transports import MCPTransport, RESTTransport
@@ -147,45 +147,47 @@ async def test_negotiate_search_lookup_and_checkout_over_mcp() -> None:
     policy = AllowlistHostPolicy(["shop.example"])
     agent = AgentProfile(profile_url="https://agent.example/.well-known/ucp")
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http:
-        client = CommerceClient(policy=policy, agent=agent, http=http)
-        session = await client.negotiate("shop.example")
+        client = UCPClient(
+            agent_profile_url=agent.profile_url, policy=policy, agent=agent, http=http
+        )
+        session = (await client.connect("shop.example")).negotiated
         assert session.supports(DISCOUNT) is False  # agent did not declare it
         assert session.supports("dev.ucp.shopping.checkout") is True
-        await client.discover("shop.example")
-        await client.discover("shop.example", force_refresh=True)
+        await client.profile("shop.example")
+        await client.profile("shop.example", force_refresh=True)
 
-        res = await client.search_catalog("shop.example", "runner")
+        res = await (await client.connect("shop.example")).search_catalog("runner")
         assert len(res.data) == 1
         assert res.data[0].variants[0].price.amount_minor == 7950
         assert res.messages[0].message == "Live inventory"
 
-        looked_up = await client.get_product("shop.example", "item-1")
+        looked_up = await (await client.connect("shop.example")).get_product("item-1")
         assert looked_up.data is not None
         assert looked_up.data.item_id == "item-1"
 
-        created = await client.create_checkout(
-            "shop.example",
+        created = await (await client.connect("shop.example")).create_checkout(
             line_items=[{"sku_id": "sku-42", "quantity": 1}],
             buyer={"email": "a@example.com"},
         )
         assert created.data.id == "chk-1"
-        await client.create_checkout(
-            "shop.example", line_items=[{"sku_id": "sku-42", "quantity": 1}]
+        await (await client.connect("shop.example")).create_checkout(
+            line_items=[{"sku_id": "sku-42", "quantity": 1}]
         )
 
-        fetched = await client.get_checkout("shop.example", "chk-1")
+        fetched = await (await client.connect("shop.example")).get_checkout("chk-1")
         assert fetched.data.status == "ready_for_complete"
 
-        completed = await client.complete_checkout(
-            "shop.example",
+        completed = await (await client.connect("shop.example")).complete_checkout(
             "chk-1",
             payment=fake_payment("tok"),
             extension_fields={"discounts": {"codes": ["WELCOME"]}},
         )
         assert completed.data.status == "completed"
-        await client.complete_checkout("shop.example", "chk-1", payment=fake_payment("tok"))
+        await (await client.connect("shop.example")).complete_checkout(
+            "chk-1", payment=fake_payment("tok")
+        )
 
-        canceled = await client.cancel_checkout("shop.example", "chk-1")
+        canceled = await (await client.connect("shop.example")).cancel_checkout("chk-1")
         assert canceled.data.status == "canceled"
 
     search_args = arguments["search_catalog"][0]
@@ -224,20 +226,21 @@ async def test_discover_profile_ttl_expires_and_refetches() -> None:
     policy = AllowlistHostPolicy(["shop.example"])
     agent = AgentProfile(profile_url="https://agent.example/.well-known/ucp")
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http:
-        client = CommerceClient(
+        client = UCPClient(
+            agent_profile_url=agent.profile_url,
             policy=policy,
             agent=agent,
             profile_ttl_seconds=60.0,
             clock=lambda: now,
             http=http,
         )
-        await client.discover("shop.example")
+        await client.profile("shop.example")
         now = 159.0
-        await client.discover("shop.example")
+        await client.profile("shop.example")
         assert discovery_hits == 1
 
         now = 160.0
-        await client.discover("shop.example")
+        await client.profile("shop.example")
         assert discovery_hits == 2
 
 
@@ -259,12 +262,13 @@ async def test_update_checkout_over_rest_respects_unset_sentinel() -> None:
     policy = AllowlistHostPolicy(["shop.example"])
     agent = AgentProfile(profile_url="https://agent.example/.well-known/ucp")
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http:
-        client = CommerceClient(policy=policy, agent=agent, http=http)
-        search = await client.search_catalog("shop.example", "shoe")
+        client = UCPClient(
+            agent_profile_url=agent.profile_url, policy=policy, agent=agent, http=http
+        )
+        search = await (await client.connect("shop.example")).search_catalog("shoe")
         assert len(search.data) == 1
 
-        res = await client.update_checkout(
-            "shop.example",
+        res = await (await client.connect("shop.example")).update_checkout(
             "chk-1",
             line_items=[{"sku_id": "s1", "quantity": 1}],
             buyer={"email": "buyer@example.com"},
@@ -272,8 +276,10 @@ async def test_update_checkout_over_rest_respects_unset_sentinel() -> None:
         )
         assert res.data.status == "ready_for_complete"
 
-        await client.update_checkout("shop.example", "chk-1", buyer={"email": "only@example.com"})
-        await client.update_checkout("shop.example", "chk-1")
+        await (await client.connect("shop.example")).update_checkout(
+            "chk-1", buyer={"email": "only@example.com"}
+        )
+        await (await client.connect("shop.example")).update_checkout("chk-1")
 
     assert seen_payloads[0] == {
         "line_items": [{"sku_id": "s1", "quantity": 1}],
@@ -290,23 +296,33 @@ async def test_client_discovery_failure_and_missing_transport() -> None:
 
     async with (
         httpx2.AsyncClient(transport=httpx2.MockTransport(lambda _: httpx2.Response(503))) as http,
-        CommerceClient(policy=policy, agent=agent, http=http) as client,
+        UCPClient(
+            agent_profile_url=agent.profile_url, policy=policy, agent=agent, http=http
+        ) as client,
     ):
         with pytest.raises(UCPError, match="HTTP 503"):
-            await client.discover("shop.example")
+            await client.profile("shop.example")
 
     async with httpx2.AsyncClient(
         transport=httpx2.MockTransport(
             lambda _: httpx2.Response(200, json=_merchant_profile_json(transport="mcp"))
         )
     ) as http:
-        client = CommerceClient(policy=policy, agent=agent, http=http, transports={})
+        client = UCPClient(
+            agent_profile_url=agent.profile_url,
+            policy=policy,
+            agent=agent,
+            http=http,
+            transports={},
+        )
         with pytest.raises(UCPError, match="No transport implementation"):
-            await client.search_catalog("shop.example", "shoe")
+            await (await client.connect("shop.example")).search_catalog("shoe")
 
-    async with CommerceClient(policy=policy, agent=agent) as owned_client:
+    async with UCPClient(
+        agent_profile_url=agent.profile_url, policy=policy, agent=agent
+    ) as owned_client:
         with pytest.raises(UCPError, match="HostPolicy"):
-            await owned_client.discover("evil.example")
+            await owned_client.profile("evil.example")
 
 
 async def test_transport_retries_on_429_and_5xx_with_retry_after() -> None:

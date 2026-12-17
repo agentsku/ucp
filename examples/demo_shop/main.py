@@ -60,10 +60,7 @@ async def main() -> None:
             )
             print(f"Created checkout {checkout.data.id} ({checkout.data.status})")
 
-            completed = await discovered.complete_checkout(
-                checkout.data.id,
-                payment=fake_payment("demo-tok"),
-            )
+            completed = await discovered.pay(checkout.data, payment=fake_payment("demo-tok"))
             print(f"Completed checkout {completed.data.id} ({completed.data.status})")
 
 

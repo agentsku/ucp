@@ -10,7 +10,7 @@ from typing import Any
 import httpx2
 import pytest
 
-from ucp.client import ClientExtension, CommerceClient, MerchantSession, UCPClient
+from ucp.client import ClientExtension, MerchantSession, UCPClient
 from ucp.core import ConflictError, RequestContext, UCPError
 from ucp.jose import LocalSigner
 from ucp.protocol import DEFAULT_AGENT_CAPABILITIES, AgentProfile, AllowlistHostPolicy
@@ -371,7 +371,7 @@ async def test_client_extension_verifies_responses_and_refreshes_keys_once() -> 
             http=http,
             extensions=[ext],
         )
-        assert client.raw._agent.supported_capabilities == DEFAULT_AGENT_CAPABILITIES | {LOCK}
+        assert client.agent.supported_capabilities == DEFAULT_AGENT_CAPABILITIES | {LOCK}
         session = await client.connect("shop.example")
         assert isinstance(session, MerchantSession)
         assert session.supports(LOCK)
@@ -393,19 +393,19 @@ async def test_client_extension_verifies_responses_and_refreshes_keys_once() -> 
 
 async def test_client_requires_negotiated_capability() -> None:
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(_handler({}, []))) as http:
-        client = CommerceClient(
+        client = UCPClient(
+            agent_profile_url="https://agent.example/.well-known/ucp",
             policy=AllowlistHostPolicy(["shop.example"]),
             agent=AgentProfile(profile_url="https://agent.example/.well-known/ucp"),
             http=http,
         )
         with pytest.raises(UCPError, match=f"did not negotiate {LOCK}"):
-            await client.complete_checkout(
-                "shop.example", "chk-1", payment=fake_payment(), require_capability=LOCK
+            await (await client.connect("shop.example")).complete_checkout(
+                "chk-1", payment=fake_payment(), require_capability=LOCK
             )
-        profile = await client.discover("shop.example")
-        session = MerchantSession(client, profile)
-        assert session.supports(LOCK)  # advertised, not yet negotiated
-        assert not (await client.negotiate("shop.example")).supports(LOCK)  # agent lacks it
+        profile = await client.profile("shop.example")
+        assert profile.supports(LOCK)  # advertised by the merchant ...
+        assert not (await client.connect("shop.example")).supports(LOCK)  # ... agent lacks it
 
 
 async def test_completion_requires_the_persisted_seal() -> None:
@@ -444,10 +444,10 @@ async def test_attestation_crosses_the_rest_wire_and_skips_pending_payments() ->
     )
     async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as http:
         client = UCPClient(agent_profile_url=agent.profile_url, http=http, signer=agent.key)
-        created = await client.raw.call_tool("shop.example", "create_checkout", CREATE)
+        created = await (await client.connect("shop.example")).call_tool("create_checkout", CREATE)
         with pytest.raises(UCPError) as rejected:
-            await client.raw.call_tool(
-                "shop.example", "complete_checkout", {"id": created["id"], "checkout": {}}
+            await (await client.connect("shop.example")).call_tool(
+                "complete_checkout", {"id": created["id"], "checkout": {}}
             )
     # The extension block rides beside `messages` in the error body and back into UCPError.
     assert rejected.value.http_status == 400

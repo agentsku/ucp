@@ -4,7 +4,7 @@ from typing import Any
 import httpx2
 import pytest
 
-from ucp.client import CommerceClient
+from ucp.client import UCPClient
 from ucp.jose import LocalSigner
 from ucp.protocol import (
     AgentProfile,
@@ -113,24 +113,26 @@ async def test_cart_and_order_lifecycle_over_rest() -> None:
     policy = AllowlistHostPolicy(["shop.example"])
     agent = AgentProfile(profile_url="https://agent.example/.well-known/ucp")
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http:
-        client = CommerceClient(policy=policy, agent=agent, http=http)
+        client = UCPClient(
+            agent_profile_url=agent.profile_url, policy=policy, agent=agent, http=http
+        )
         line = [{"item": {"id": "sku-1"}, "quantity": 1}]
-        created = await client.create_cart("shop.example", line_items=line)
+        created = await (await client.connect("shop.example")).create_cart(line_items=line)
         assert created.data.id == "cart-1"
         assert created.data.expires_at == "2026-12-13T00:00:00+00:00"
         assert created.data.continue_url == "https://shop.example/cart/cart-1"
         assert created.data.line_items[0].id == "li-1"
         assert created.data.line_items[0].sku_id == "sku-1"
 
-        fetched = await client.get_cart("shop.example", "cart-1")
+        fetched = await (await client.connect("shop.example")).get_cart("cart-1")
         assert fetched.data.total is not None
         assert fetched.data.total.amount_minor == 8000
 
-        await client.update_cart("shop.example", "cart-1", line_items=line)
-        await client.update_cart("shop.example", "cart-1")
-        await client.cancel_cart("shop.example", "cart-1")
+        await (await client.connect("shop.example")).update_cart("cart-1", line_items=line)
+        await (await client.connect("shop.example")).update_cart("cart-1")
+        await (await client.connect("shop.example")).cancel_cart("cart-1")
 
-        order = (await client.get_order("shop.example", "ord-1")).data
+        order = (await (await client.connect("shop.example")).get_order("ord-1")).data
         assert order.id == "ord-1"
         assert order.checkout_id == "chk-1"
         assert order.permalink_url == "https://shop.example/orders/ord-1"

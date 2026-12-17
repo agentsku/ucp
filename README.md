@@ -131,8 +131,10 @@ async with UCPClient(
     sku = catalog.data[0].variants[0].sku_id
 
     checkout = await shop.create_checkout(line_items=[{"item": {"id": sku}, "quantity": 1}])
-    completed = await shop.complete_checkout(
-        checkout.data.id,
+    # One call: refreshes the checkout, requires ready_for_complete, and completes it with a
+    # deterministic idempotency key (a retry of the same offer can never charge twice).
+    completed = await shop.pay(
+        checkout.data,
         payment={
             "instruments": [
                 {
@@ -146,6 +148,13 @@ async with UCPClient(
         },
     )
 ```
+
+`MerchantSession` also has `search_locations()`, `lookup_locations()` and `ask()` for the
+read-only `dev.ucp.common` capabilities. Extensions that implement
+`ucp.client.PaymentExtension` (for example `ap2.ucp.AP2ClientExtension`) build the completion
+inside `pay()` from its keyword options. The client fetches merchant profiles through the
+SSRF-guarded fetcher, which caches them and allows at most `max_misses_per_host` outbound
+fetches per host per minute.
 
 ### Monetary Values (`Money`)
 
@@ -186,7 +195,7 @@ Guarantees enforced by `ucp`:
 | `ucp.core` | `Money`, `RequestContext`, `UCPMessage`, `UCPResponse`, `UCPError`, `Severity`, `redact`, `safe_path_segment`, `Clock`, `SystemClock`, `FakeClock`, `UNSET` | Minor-unit money (ISO 4217, codes upper-cased), typed errors with UCP severities and redacted wire messages, injection-safe path segments, request context, clocks, and envelopes |
 | `ucp.protocol` | `negotiate`, `negotiate_session`, `build_ucp_profile`, `namespace_authority_ok`, `canonical_entity_urls`, `transition`, `sign_request`, `verify_request`, `sign_order_webhook`, `verify_order_webhook`, `SafeHTTPSHostPolicy`, `AllowlistHostPolicy` | Discovery, capability negotiation, checkout state machine, RFC 9421 signatures, SSRF host policies |
 | `ucp.server` | `MerchantApp`, `MerchantServer`/`Shop`, `CheckoutExtension`, `RequestPipeline`, `Middleware`, `compose`, `PipelineConfig`, `CatalogPort`, `CartPort`, `CheckoutPort`, `OrderPort`, `PaymentPort`, `IdempotencyStore`, `AuditStore`, `OutboxStore`, `MokaReplayCache` | ASGI merchant app, hexagonal server facade, extension registry, ports, middleware chain |
-| `ucp.client` | `UCPClient`, `MerchantSession`, `ClientExtension`, `CommerceClient`, `SafeProfileFetcher`, `make_guarded_client`, `CircuitBreaker` | Async client, SSRF-guarded profile fetcher, circuit breaker |
+| `ucp.client` | `UCPClient`, `MerchantSession`, `ClientExtension`, `PaymentExtension`, `PaymentPlan`, `SafeProfileFetcher`, `make_guarded_client`, `CircuitBreaker` | Async client with typed sessions and one-call `pay()`, SSRF-guarded profile fetcher, circuit breaker |
 | `ucp.transports` | `MCPTransport`, `RESTTransport`, `UCPTransport`, `mcp.create_app`, `rest.create_app` | Stateless MCP & REST client transports and zero-dependency ASGI server factories |
 | `ucp.jose` | `Signer`, `LocalSigner`, `KeyRing`, `jws_sign`, `jws_verify`, `parse_jwk_set` | JOSE facade (`ES256`/`ES384`/`ES512`, `Ed25519`, legacy `EdDSA`) with RFC 8785 JCS; one async `Signer` (`kid`, `alg`, `public_jwk()`, `sign()`) for local keys and KMS/HSM adapters |
 | `ucp.testing` | `create_fake_shop`, `fake_payment`, fake ports & agent, `FakeIdempotencyStore`, `FakeAuditStore`, `FakeOutboxStore`, contract suites | In-memory test doubles (never for production) and adapter contract tests |

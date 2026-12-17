@@ -3,7 +3,7 @@ import json
 import httpx2
 import pytest
 
-from ucp.client import DiscoveredShop, MerchantSession, UCPClient
+from ucp.client import MerchantSession, UCPClient
 from ucp.core import UCPError
 from ucp.jose import JOSEError, LocalSigner, jws_verify
 from ucp.protocol.policy import normalize_authority
@@ -140,7 +140,6 @@ async def test_zero_dep_mcp_sse_origin_and_jsonrpc_edges() -> None:
 
 async def test_merchant_server_asgi_app_and_merchant_session() -> None:
     assert Shop is MerchantServer
-    assert DiscoveredShop is MerchantSession
 
     key = LocalSigner.generate(kid="ms-1")
     catalog = FakeCatalogPort()

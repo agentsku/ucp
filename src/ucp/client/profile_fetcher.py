@@ -6,6 +6,7 @@ import asyncio
 import socket
 from collections.abc import Callable, Iterable
 from copy import deepcopy
+from threading import Lock
 from typing import Any
 from weakref import WeakValueDictionary
 
@@ -154,6 +155,24 @@ def _parse_max_age(headers: httpx2.Headers, *, cap_seconds: float) -> float:
     return min(cap_seconds, max(0.0, remaining))
 
 
+class _MissBudget:
+    """Per-target-host budget for cache misses (SEC-01): only outbound fetches are limited, so a
+    warm cache keeps serving, and memory stays bounded however many hosts are named."""
+
+    def __init__(self, *, max_misses: int, window_seconds: float, max_hosts: int) -> None:
+        self._max, self._window = max_misses, window_seconds
+        self._hits: Moka[str, list[float]] = Moka(max(1, max_hosts), ttl=window_seconds)
+        self._lock = Lock()
+
+    def take(self, host: str, now: float) -> bool:
+        with self._lock:
+            recent = [t for t in self._hits.get(host) or () if t > now - self._window]
+            if len(recent) >= self._max:
+                return False
+            self._hits.set(host, [*recent, now])
+            return True
+
+
 class SafeProfileFetcher:
     """Fetches caller/merchant UCP profiles safely (SSRF defenses + Moka TinyLFU cache).
 
@@ -162,6 +181,8 @@ class SafeProfileFetcher:
     - Short timeout and streaming response byte size cap
     - Thread-safe TinyLFU cache via `moka_py.Moka` honoring `Cache-Control` capped by `max_ttl_seconds`
     - Failure rate-limiting via per-host `CircuitBreaker`
+    - At most `max_misses_per_host` outbound fetches per host per `miss_window_seconds`
+      (SEC-01); cache hits are never limited
     """
 
     def __init__(
@@ -176,6 +197,8 @@ class SafeProfileFetcher:
         timer: Callable[[], float] | None = None,
         resolver: HostResolver = _default_resolver,
         breaker: CircuitBreaker | None = None,
+        max_misses_per_host: int = 30,
+        miss_window_seconds: float = 60.0,
     ) -> None:
         self._owns_http = http is None
         self._http = http or make_guarded_client(timeout=timeout, resolver=resolver)
@@ -188,6 +211,11 @@ class SafeProfileFetcher:
         self._resolver = resolver
         self._breaker = breaker or CircuitBreaker(
             failure_threshold=3, recovery_timeout_seconds=30.0, clock=clock
+        )
+        self._misses = _MissBudget(
+            max_misses=max_misses_per_host,
+            window_seconds=miss_window_seconds,
+            max_hosts=max(1, max_cache_entries) * 4,
         )
         self._cache_enabled = max_cache_entries > 0
         self._cache: Moka[str, tuple[dict[str, Any], float]] = Moka(max(1, max_cache_entries))
@@ -225,6 +253,10 @@ class SafeProfileFetcher:
                     self._cache.remove(profile_url)
                 target = check_transport(self._http, profile_url)
                 self._breaker.check(target)
+                if not self._misses.take(target, self._timer()):
+                    raise UCPError(
+                        "Too many profile fetches for this host", code=429, reason="rate_limited"
+                    )
                 # Only the worker that started a request may change its circuit.
                 host = target
                 if not self._owns_http and self._resolver is not _default_resolver:

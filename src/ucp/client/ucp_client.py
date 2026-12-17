@@ -1,19 +1,27 @@
-"""High-level transport-agnostic UCP client (`UCPClient`) and typed `MerchantSession`."""
+"""The agent-side UCP client: `UCPClient` discovers merchants, `MerchantSession` talks to one.
+
+    async with UCPClient(agent_profile_url=..., signer=agent_signer) as client:
+        shop = await client.connect("shop.example")
+        checkout = (await shop.create_checkout(line_items=[...])).data
+        done = await shop.pay(checkout, payment=...)
+
+`connect()` validates the merchant host, fetches `/.well-known/ucp` through the SSRF-guarded
+fetcher, and negotiates the protocol version, transport and capabilities once; the session then
+calls that binding directly, RFC 9421-signing every request with `signer`.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 import httpx2
 
-from ucp.client.extensions import ClientExtension
-from ucp.client.profile_fetcher import (
-    SafeProfileFetcher,
-    make_guarded_client,
-)
+from ucp.client.extensions import ClientExtension, PaymentExtension, PaymentPlan
+from ucp.client.profile_fetcher import SafeProfileFetcher, make_guarded_client
 from ucp.client.resilience import CircuitBreaker
 from ucp.core.errors import UCPError
 from ucp.core.types import UNSET, UCPResponse
@@ -39,15 +47,7 @@ from ucp.transports._http_common import UCPTransport
 from ucp.transports.mcp import MCPTransport
 from ucp.transports.rest import RESTTransport
 
-
-def _parse_catalog_list(session: NegotiatedSession, raw: dict[str, Any]) -> tuple[CatalogItem, ...]:
-    raw_items = raw.get("products") or raw.get("items") or []
-    return tuple(
-        parsed
-        for entry in (raw_items if isinstance(raw_items, list) else [])
-        if isinstance(entry, dict)
-        and (parsed := parse_catalog_item(entry, merchant_host=session.merchant_host)) is not None
-    )
+type Parse[T] = Callable[[str, dict[str, Any]], T]
 
 
 def _unwrap(raw: dict[str, Any], key: str) -> dict[str, Any]:
@@ -55,30 +55,73 @@ def _unwrap(raw: dict[str, Any], key: str) -> dict[str, Any]:
     return inner if isinstance(inner, dict) else raw
 
 
-class CommerceClient:
-    """Async UCP client that negotiates capabilities and auto-selects MCP or REST."""
+def _catalog_list(host: str, raw: dict[str, Any]) -> tuple[CatalogItem, ...]:
+    raw_items = raw.get("products") or raw.get("items") or []
+    return tuple(
+        parsed
+        for entry in (raw_items if isinstance(raw_items, list) else [])
+        if isinstance(entry, dict)
+        and (parsed := parse_catalog_item(entry, merchant_host=host)) is not None
+    )
+
+
+def _cart(host: str, raw: dict[str, Any]) -> Cart:
+    return parse_cart(_unwrap(raw, "cart"), merchant_host=host)
+
+
+def _checkout(host: str, raw: dict[str, Any]) -> Checkout:
+    return parse_checkout(_unwrap(raw, "checkout"), merchant_host=host)
+
+
+def _document(_host: str, raw: dict[str, Any]) -> dict[str, Any]:
+    return raw
+
+
+def payment_idempotency_key(checkout: Checkout) -> str:
+    """A deterministic completion key: retrying `pay()` for the same offer (same id and
+    version) after a timeout is deduplicated by the merchant instead of charging again."""
+    digest = hashlib.sha256(f"{checkout.id}\x00{checkout.version}".encode()).hexdigest()
+    return f"pay_{digest[:32]}"
+
+
+class UCPClient:
+    """Agent-role UCP client. Use `connect()` to get a `MerchantSession` for one merchant."""
 
     def __init__(
         self,
         *,
-        policy: HostPolicy,
-        agent: AgentProfile,
+        agent_profile_url: str,
+        signer: Signer | None = None,
+        policy: HostPolicy | None = None,
+        allowed_hosts: Iterable[str] | None = None,
+        agent: AgentProfile | None = None,
         timeout: float = 15.0,
         profile_ttl_seconds: float = 3600.0,
         clock: Callable[[], float] = time.monotonic,
         http: httpx2.AsyncClient | None = None,
-        transports: dict[str, UCPTransport] | None = None,
-        signer: Signer | None = None,
+        transports: Mapping[str, UCPTransport] | None = None,
         circuit_breaker: CircuitBreaker | None = None,
         extensions: Sequence[ClientExtension] = (),
     ) -> None:
-        """`signer`, when given, RFC 9421-signs every request with the agent's profile key."""
-        self._policy = policy
-        self._agent = agent
-        self._extensions = tuple(extensions)
+        """`signer` RFC 9421-signs every request with the key published in the agent profile.
+
+        Without `policy`, `allowed_hosts` restricts merchants to an allowlist; otherwise any
+        public HTTPS host passes `SafeHTTPSHostPolicy`.
+        """
+        self._policy: HostPolicy = policy or (
+            AllowlistHostPolicy(allowed_hosts)
+            if allowed_hosts is not None
+            else SafeHTTPSHostPolicy()
+        )
+        self.extensions: tuple[ClientExtension, ...] = tuple(extensions)
+        self.agent = agent or AgentProfile(
+            profile_url=agent_profile_url,
+            supported_capabilities=DEFAULT_AGENT_CAPABILITIES
+            | {ext.name for ext in self.extensions},
+        )
         self._breaker = circuit_breaker
-        self._owns_http = http is None
         self._timeout = timeout
+        self._owns_http = http is None
         self._http = http or make_guarded_client(timeout=timeout)
         self._transports: dict[str, UCPTransport] = (
             dict(transports)
@@ -96,19 +139,19 @@ class CommerceClient:
             timer=clock,
         )
 
-    async def __aenter__(self) -> CommerceClient:
+    async def __aenter__(self) -> UCPClient:
         return self
 
     async def __aexit__(self, *_: object) -> None:
         await self.aclose()
 
     async def aclose(self) -> None:
-        """Close the owned HTTP client if constructed internally."""
+        """Close the HTTP client if this client created it."""
         if self._owns_http:
             await self._http.aclose()
 
-    async def discover(self, host: str, *, force_refresh: bool = False) -> MerchantProfile:
-        """Fetch, validate, and TTL-cache a merchant's /.well-known/ucp profile."""
+    async def profile(self, host: str, *, force_refresh: bool = False) -> MerchantProfile:
+        """Fetch, validate and cache a merchant's `/.well-known/ucp` profile."""
         normalized = self._policy.validate_merchant_host(host)
         url = f"https://{normalized}/.well-known/ucp"
         document = await self._fetcher.fetch(url, force_refresh=force_refresh)
@@ -118,97 +161,132 @@ class CommerceClient:
             self._fetcher.invalidate(url)
             raise
 
-    async def negotiate(self, host: str) -> NegotiatedSession:
-        """Discover a merchant and negotiate capabilities & transport."""
-        return negotiate_session(self._agent, await self.discover(host))
+    async def connect(
+        self, shop_url_or_host: str, *, force_refresh: bool = False
+    ) -> MerchantSession:
+        """Discover a merchant, negotiate with it, and return its `MerchantSession`."""
+        host = shop_url_or_host.strip()
+        if "://" in host:
+            parsed = clean_url(host)
+            if parsed.scheme != "https" or not parsed.hostname:
+                raise UCPError(f"Shop URL must be HTTPS: {shop_url_or_host!r}")
+            host = parsed.hostname
+        profile = await self.profile(host, force_refresh=force_refresh)
+        return MerchantSession(self, profile, negotiate_session(self.agent, profile))
 
-    async def _invoke_session(
+    discover = connect
+
+    async def _invoke(
         self,
-        session: NegotiatedSession,
+        negotiated: NegotiatedSession,
         operation: str,
         payload: dict[str, Any],
         *,
-        idempotency_key: str | None = None,
+        idempotency_key: str | None,
     ) -> dict[str, Any]:
-        transport = self._transports.get(session.binding.transport)
+        host = negotiated.merchant_host
+        transport = self._transports.get(negotiated.binding.transport)
         if transport is None:
             raise UCPError(
-                f"No transport implementation registered for {session.binding.transport!r}"
+                f"No transport implementation registered for {negotiated.binding.transport!r}"
             )
         if self._breaker is not None:
-            self._breaker.check(session.merchant_host)
+            self._breaker.check(host)
         try:
             async with asyncio.timeout(self._timeout):
                 raw = await transport.invoke(
-                    endpoint=session.binding.endpoint,
+                    endpoint=negotiated.binding.endpoint,
                     operation=operation,
                     payload=payload,
-                    agent_profile_url=self._agent.profile_url,
+                    agent_profile_url=self.agent.profile_url,
                     idempotency_key=idempotency_key,
                 )
         except (TimeoutError, httpx2.HTTPError) as exc:
             if self._breaker:
-                self._breaker.record_failure(session.merchant_host)
+                self._breaker.record_failure(host)
             raise UCPError("Transport failed", code=502) from exc
         except UCPError as exc:
             if self._breaker and (exc.http_status or 0) >= 500:
-                self._breaker.record_failure(session.merchant_host)
+                self._breaker.record_failure(host)
             raise
         finally:
             if self._breaker:
-                self._breaker.cancel_probe(session.merchant_host)
+                self._breaker.cancel_probe(host)
         if self._breaker is not None:
-            self._breaker.record_success(session.merchant_host)
+            self._breaker.record_success(host)
         return raw
 
-    async def call_tool(
-        self,
-        host: str,
-        operation: str,
-        payload: dict[str, Any],
-        *,
-        idempotency_key: str | None = None,
-    ) -> dict[str, Any]:
-        """Invoke a raw UCP operation over the merchant's negotiated transport."""
-        session = await self.negotiate(host)
-        return await self._invoke_session(
-            session, operation, payload, idempotency_key=idempotency_key
-        )
+
+class MerchantSession:
+    """A negotiated, typed handle on one merchant (from `UCPClient.connect()`)."""
+
+    def __init__(
+        self, client: UCPClient, profile: MerchantProfile, negotiated: NegotiatedSession
+    ) -> None:
+        self._client = client
+        self.profile = profile
+        self.host = profile.host
+        self.negotiated = negotiated
+
+    @property
+    def version(self) -> str:
+        """The negotiated UCP protocol version."""
+        return self.negotiated.version
+
+    @property
+    def transport(self) -> str:
+        """The negotiated transport (`mcp` or `rest`)."""
+        return self.negotiated.binding.transport
+
+    def supports(self, capability: str) -> bool:
+        """True if `capability` was negotiated with this merchant."""
+        return self.negotiated.supports(capability)
+
+    async def refresh(self) -> MerchantSession:
+        """Re-fetch the merchant profile (e.g. after key rotation) and re-negotiate."""
+        self.profile = await self._client.profile(self.host, force_refresh=True)
+        self.negotiated = negotiate_session(self._client.agent, self.profile)
+        return self
 
     async def _run[T](
         self,
-        host: str,
         operation: str,
         payload: dict[str, Any],
-        parse: Callable[[NegotiatedSession, dict[str, Any]], T],
+        parse: Parse[T],
         *,
         idempotency_key: str | None = None,
         require_capability: str | None = None,
     ) -> UCPResponse[T]:
-        profile = await self.discover(host)
-        session = negotiate_session(self._agent, profile)
-        if require_capability is not None and not session.supports(require_capability):
-            raise UCPError(f"{session.merchant_host} did not negotiate {require_capability}")
-        raw = await self._invoke_session(
-            session, operation, payload, idempotency_key=idempotency_key
+        if require_capability is not None and not self.supports(require_capability):
+            raise UCPError(f"{self.host} did not negotiate {require_capability}")
+        raw = await self._client._invoke(
+            self.negotiated, operation, payload, idempotency_key=idempotency_key
         )
-        for ext in self._extensions:
+        for ext in self._client.extensions:
             try:
-                ext.verify_response(operation, raw, profile.signing_keys)
+                ext.verify_response(operation, raw, self.profile.signing_keys)
             except UCPError as exc:
                 if exc.reason != "key_not_found":
                     raise
-                profile = await self.discover(host, force_refresh=True)
-                ext.verify_response(operation, raw, profile.signing_keys)
+                await self.refresh()  # BUG-07: one refresh of /.well-known/ucp on rotation
+                ext.verify_response(operation, raw, self.profile.signing_keys)
         return UCPResponse(
-            data=parse(session, raw),
-            version=session.version,
+            data=parse(self.host, raw),
+            version=self.version,
             messages=parse_messages(raw.get("messages")),
         )
 
+    async def call_tool(
+        self, operation: str, payload: dict[str, Any], *, idempotency_key: str | None = None
+    ) -> dict[str, Any]:
+        """Invoke a raw UCP operation and return the merchant's JSON (extensions still verify)."""
+        response = await self._run(operation, payload, _document, idempotency_key=idempotency_key)
+        return response.data
+
+    # -- Catalog ------------------------------------------------------------------------------
+
     async def search_catalog(
         self,
-        host: str,
         query: str,
         *,
         limit: int = 20,
@@ -216,7 +294,7 @@ class CommerceClient:
         filters: dict[str, Any] | None = None,
         cursor: str | None = None,
     ) -> UCPResponse[tuple[CatalogItem, ...]]:
-        """Search a merchant catalog via `search_catalog` / `POST /catalog/search`."""
+        """Search the catalog (`search_catalog` / `POST /catalog/search`)."""
         catalog: dict[str, Any] = {
             "query": query,
             "pagination": {"cursor": cursor} if cursor else {"limit": limit},
@@ -225,11 +303,10 @@ class CommerceClient:
             catalog["context"] = context
         if filters is not None:
             catalog["filters"] = filters
-        return await self._run(host, "search_catalog", {"catalog": catalog}, _parse_catalog_list)
+        return await self._run("search_catalog", {"catalog": catalog}, _catalog_list)
 
     async def get_product(
         self,
-        host: str,
         product_id: str,
         *,
         selected: list[dict[str, str]] | None = None,
@@ -245,117 +322,86 @@ class CommerceClient:
         if context is not None:
             catalog["context"] = context
         return await self._run(
-            host,
             "get_product",
             {"catalog": catalog},
-            lambda s, r: parse_catalog_item(_unwrap(r, "product"), merchant_host=s.merchant_host),
+            lambda host, raw: parse_catalog_item(_unwrap(raw, "product"), merchant_host=host),
         )
 
     async def lookup_catalog_items(
         self,
-        host: str,
         ids: Sequence[str],
         *,
         context: dict[str, Any] | None = None,
         filters: dict[str, Any] | None = None,
     ) -> UCPResponse[tuple[CatalogItem, ...]]:
-        """Batch-lookup live catalog products via UCP 2026-08-25 `catalog.ids` envelope."""
+        """Batch-lookup products by ID (`lookup_catalog`)."""
         catalog: dict[str, Any] = {"ids": list(ids)}
         if context is not None:
             catalog["context"] = context
         if filters is not None:
             catalog["filters"] = filters
-        return await self._run(host, "lookup_catalog", {"catalog": catalog}, _parse_catalog_list)
+        return await self._run("lookup_catalog", {"catalog": catalog}, _catalog_list)
+
+    # -- Cart ---------------------------------------------------------------------------------
 
     async def create_cart(
-        self,
-        host: str,
-        *,
-        line_items: list[dict[str, Any]],
-        idempotency_key: str | None = None,
+        self, *, line_items: list[dict[str, Any]], idempotency_key: str | None = None
     ) -> UCPResponse[Cart]:
-        """Create a pre-checkout shopping cart."""
+        """Create a pre-checkout cart."""
         return await self._run(
-            host,
             "create_cart",
             {"cart": {"line_items": line_items}},
-            lambda s, r: parse_cart(_unwrap(r, "cart"), merchant_host=s.merchant_host),
+            _cart,
             idempotency_key=idempotency_key,
         )
 
-    async def get_cart(self, host: str, cart_id: str) -> UCPResponse[Cart]:
-        """Retrieve an existing shopping cart by ID."""
-        return await self._run(
-            host,
-            "get_cart",
-            {"id": cart_id},
-            lambda s, r: parse_cart(_unwrap(r, "cart"), merchant_host=s.merchant_host),
-        )
+    async def get_cart(self, cart_id: str) -> UCPResponse[Cart]:
+        """Fetch a cart."""
+        return await self._run("get_cart", {"id": cart_id}, _cart)
 
     async def update_cart(
-        self,
-        host: str,
-        cart_id: str,
-        *,
-        line_items: Any = UNSET,
-        idempotency_key: str | None = None,
+        self, cart_id: str, *, line_items: Any = UNSET, idempotency_key: str | None = None
     ) -> UCPResponse[Cart]:
-        """Update a shopping cart (`UNSET` fields are omitted from the request)."""
-        cart: dict[str, Any] = {}
-        if line_items is not UNSET:
-            cart["line_items"] = line_items
+        """Update a cart (`UNSET` fields are omitted)."""
+        cart: dict[str, Any] = {} if line_items is UNSET else {"line_items": line_items}
         return await self._run(
-            host,
-            "update_cart",
-            {"id": cart_id, "cart": cart},
-            lambda s, r: parse_cart(_unwrap(r, "cart"), merchant_host=s.merchant_host),
-            idempotency_key=idempotency_key,
+            "update_cart", {"id": cart_id, "cart": cart}, _cart, idempotency_key=idempotency_key
         )
 
     async def cancel_cart(
-        self, host: str, cart_id: str, *, idempotency_key: str | None = None
+        self, cart_id: str, *, idempotency_key: str | None = None
     ) -> UCPResponse[Cart]:
-        """Cancel a shopping cart."""
+        """Cancel a cart."""
         return await self._run(
-            host,
-            "cancel_cart",
-            {"id": cart_id},
-            lambda s, r: parse_cart(_unwrap(r, "cart"), merchant_host=s.merchant_host),
-            idempotency_key=idempotency_key,
+            "cancel_cart", {"id": cart_id}, _cart, idempotency_key=idempotency_key
         )
+
+    # -- Checkout -----------------------------------------------------------------------------
 
     async def create_checkout(
         self,
-        host: str,
         *,
         line_items: list[dict[str, Any]],
         buyer: dict[str, Any] | None = None,
         idempotency_key: str | None = None,
     ) -> UCPResponse[Checkout]:
-        """Create a new UCP checkout session."""
+        """Create a checkout session."""
         checkout: dict[str, Any] = {"line_items": line_items}
         if buyer is not None:
             checkout["buyer"] = buyer
         return await self._run(
-            host,
             "create_checkout",
             {"checkout": checkout},
-            lambda s, r: parse_checkout(_unwrap(r, "checkout"), merchant_host=s.merchant_host),
+            _checkout,
             idempotency_key=idempotency_key,
         )
 
-    async def get_checkout(self, host: str, checkout_id: str) -> UCPResponse[Checkout]:
-        """Retrieve the latest state of an existing checkout session."""
-        return await self._run(
-            host,
-            "get_checkout",
-            {"id": checkout_id},
-            lambda s, r: parse_checkout(_unwrap(r, "checkout"), merchant_host=s.merchant_host),
-        )
+    async def get_checkout(self, checkout_id: str) -> UCPResponse[Checkout]:
+        """Fetch the latest state of a checkout."""
+        return await self._run("get_checkout", {"id": checkout_id}, _checkout)
 
     async def update_checkout(
         self,
-        host: str,
         checkout_id: str,
         *,
         line_items: Any = UNSET,
@@ -364,7 +410,7 @@ class CommerceClient:
         version: int | None = None,
         idempotency_key: str | None = None,
     ) -> UCPResponse[Checkout]:
-        """Update a checkout session (`UNSET` fields are omitted from the request)."""
+        """Update a checkout (`UNSET` fields are omitted)."""
         checkout: dict[str, Any] = {}
         if line_items is not UNSET:
             checkout["line_items"] = line_items
@@ -375,16 +421,14 @@ class CommerceClient:
         if fulfillment is not UNSET:
             checkout["fulfillment"] = fulfillment
         return await self._run(
-            host,
             "update_checkout",
             {"id": checkout_id, "checkout": checkout},
-            lambda s, r: parse_checkout(_unwrap(r, "checkout"), merchant_host=s.merchant_host),
+            _checkout,
             idempotency_key=idempotency_key,
         )
 
     async def complete_checkout(
         self,
-        host: str,
         checkout_id: str,
         *,
         payment: dict[str, Any],
@@ -401,302 +445,115 @@ class CommerceClient:
         if version is not None:
             checkout["version"] = version
         return await self._run(
-            host,
             "complete_checkout",
             {"id": checkout_id, "checkout": checkout},
-            lambda s, r: parse_checkout(_unwrap(r, "checkout"), merchant_host=s.merchant_host),
+            _checkout,
             idempotency_key=idempotency_key,
-            require_capability=require_capability,
-        )
-
-    async def cancel_checkout(
-        self, host: str, checkout_id: str, *, idempotency_key: str | None = None
-    ) -> UCPResponse[Checkout]:
-        """Cancel an open checkout session."""
-        return await self._run(
-            host,
-            "cancel_checkout",
-            {"id": checkout_id},
-            lambda s, r: parse_checkout(_unwrap(r, "checkout"), merchant_host=s.merchant_host),
-            idempotency_key=idempotency_key,
-        )
-
-    async def get_order(self, host: str, order_id: str) -> UCPResponse[Order]:
-        """Retrieve a post-checkout UCP Order by ID."""
-        return await self._run(
-            host,
-            "get_order",
-            {"id": order_id},
-            lambda s, r: parse_order(_unwrap(r, "order"), merchant_host=s.merchant_host),
-        )
-
-
-class MerchantSession:
-    """Strongly typed, capability-negotiated handle for one merchant (`UCPClient.connect()`)."""
-
-    def __init__(
-        self,
-        client: CommerceClient,
-        profile: MerchantProfile,
-        negotiated: NegotiatedSession | None = None,
-    ) -> None:
-        self._client = client
-        self.profile = profile
-        self.host = profile.host
-        self.negotiated = negotiated
-
-    @property
-    def version(self) -> str:
-        """Negotiated UCP protocol version (or merchant profile version if not yet negotiated)."""
-        return self.negotiated.version if self.negotiated is not None else self.profile.version
-
-    @property
-    def transport(self) -> str | None:
-        """Selected transport (`mcp` or `rest`) from capability negotiation."""
-        return self.negotiated.binding.transport if self.negotiated is not None else None
-
-    def supports(self, capability: str) -> bool:
-        """True if `capability` was negotiated (or, before negotiation, is advertised)."""
-        if self.negotiated is not None:
-            return self.negotiated.supports(capability)
-        return self.profile.supports(capability)
-
-    async def refresh(self) -> MerchantSession:
-        """Force-refresh the merchant profile and re-negotiate capabilities."""
-        self.profile = await self._client.discover(self.host, force_refresh=True)
-        self.negotiated = negotiate_session(self._client._agent, self.profile)
-        return self
-
-    async def call_tool(
-        self,
-        operation: str,
-        payload: dict[str, Any],
-        *,
-        idempotency_key: str | None = None,
-    ) -> dict[str, Any]:
-        """Invoke a raw UCP operation against this merchant."""
-        return await self._client.call_tool(
-            self.host, operation, payload, idempotency_key=idempotency_key
-        )
-
-    async def search_catalog(
-        self,
-        query: str,
-        *,
-        limit: int = 20,
-        context: dict[str, Any] | None = None,
-        filters: dict[str, Any] | None = None,
-        cursor: str | None = None,
-    ) -> UCPResponse[tuple[CatalogItem, ...]]:
-        """Search this shop's catalog."""
-        return await self._client.search_catalog(
-            self.host, query, limit=limit, context=context, filters=filters, cursor=cursor
-        )
-
-    async def get_product(
-        self,
-        product_id: str,
-        *,
-        selected: list[dict[str, str]] | None = None,
-        preferences: list[str] | None = None,
-        context: dict[str, Any] | None = None,
-    ) -> UCPResponse[CatalogItem | None]:
-        """Fetch one product from this shop."""
-        return await self._client.get_product(
-            self.host, product_id, selected=selected, preferences=preferences, context=context
-        )
-
-    async def lookup_catalog_items(
-        self,
-        ids: Sequence[str],
-        *,
-        context: dict[str, Any] | None = None,
-        filters: dict[str, Any] | None = None,
-    ) -> UCPResponse[tuple[CatalogItem, ...]]:
-        """Batch-lookup products from this shop."""
-        return await self._client.lookup_catalog_items(
-            self.host, ids, context=context, filters=filters
-        )
-
-    async def create_cart(
-        self,
-        *,
-        line_items: list[dict[str, Any]],
-        idempotency_key: str | None = None,
-    ) -> UCPResponse[Cart]:
-        """Create a shopping cart at this shop."""
-        return await self._client.create_cart(
-            self.host, line_items=line_items, idempotency_key=idempotency_key
-        )
-
-    async def get_cart(self, cart_id: str) -> UCPResponse[Cart]:
-        """Retrieve a shopping cart by ID."""
-        return await self._client.get_cart(self.host, cart_id)
-
-    async def update_cart(
-        self,
-        cart_id: str,
-        *,
-        line_items: Any = UNSET,
-        idempotency_key: str | None = None,
-    ) -> UCPResponse[Cart]:
-        """Update a shopping cart at this shop."""
-        return await self._client.update_cart(
-            self.host, cart_id, line_items=line_items, idempotency_key=idempotency_key
-        )
-
-    async def cancel_cart(
-        self, cart_id: str, *, idempotency_key: str | None = None
-    ) -> UCPResponse[Cart]:
-        """Cancel a shopping cart at this shop."""
-        return await self._client.cancel_cart(self.host, cart_id, idempotency_key=idempotency_key)
-
-    async def create_checkout(
-        self,
-        *,
-        line_items: list[dict[str, Any]],
-        buyer: dict[str, Any] | None = None,
-        idempotency_key: str | None = None,
-    ) -> UCPResponse[Checkout]:
-        """Create a checkout session at this shop."""
-        return await self._client.create_checkout(
-            self.host, line_items=line_items, buyer=buyer, idempotency_key=idempotency_key
-        )
-
-    async def get_checkout(self, checkout_id: str) -> UCPResponse[Checkout]:
-        """Retrieve a checkout session by ID."""
-        return await self._client.get_checkout(self.host, checkout_id)
-
-    async def update_checkout(
-        self,
-        checkout_id: str,
-        *,
-        line_items: Any = UNSET,
-        buyer: Any = UNSET,
-        fulfillment: Any = UNSET,
-        version: int | None = None,
-        idempotency_key: str | None = None,
-    ) -> UCPResponse[Checkout]:
-        """Update a checkout session at this shop."""
-        return await self._client.update_checkout(
-            self.host,
-            checkout_id,
-            line_items=line_items,
-            buyer=buyer,
-            fulfillment=fulfillment,
-            version=version,
-            idempotency_key=idempotency_key,
-        )
-
-    async def complete_checkout(
-        self,
-        checkout_id: str,
-        *,
-        payment: dict[str, Any],
-        version: int | None = None,
-        idempotency_key: str | None = None,
-        extension_fields: Mapping[str, Mapping[str, Any]] | None = None,
-        require_capability: str | None = None,
-    ) -> UCPResponse[Checkout]:
-        """Complete a checkout session at this shop."""
-        return await self._client.complete_checkout(
-            self.host,
-            checkout_id,
-            payment=payment,
-            version=version,
-            idempotency_key=idempotency_key,
-            extension_fields=extension_fields,
             require_capability=require_capability,
         )
 
     async def cancel_checkout(
         self, checkout_id: str, *, idempotency_key: str | None = None
     ) -> UCPResponse[Checkout]:
-        """Cancel a checkout session at this shop."""
-        return await self._client.cancel_checkout(
-            self.host, checkout_id, idempotency_key=idempotency_key
+        """Cancel a checkout."""
+        return await self._run(
+            "cancel_checkout", {"id": checkout_id}, _checkout, idempotency_key=idempotency_key
         )
+
+    async def pay(
+        self,
+        checkout: Checkout | str,
+        *,
+        payment: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
+        **options: Any,
+    ) -> UCPResponse[Checkout]:
+        """Complete a checkout in one call.
+
+        Refreshes the checkout, requires `ready_for_complete`, and lets the negotiated
+        `PaymentExtension` that governs it (for example AP2) build the payment and its
+        extension fields from `options`. Otherwise `payment` is sent as given. The completion
+        uses a deterministic idempotency key, so retrying the same offer cannot charge twice.
+        """
+        current = (
+            await self.get_checkout(checkout if isinstance(checkout, str) else checkout.id)
+        ).data
+        if current.status != "ready_for_complete":
+            raise UCPError(
+                f"Checkout is {current.status}, not ready for payment",
+                code=409,
+                reason="requires_escalation"
+                if current.status == "requires_escalation"
+                else "checkout_not_ready",
+            )
+        plans: list[tuple[PaymentExtension, PaymentPlan]] = []
+        for ext in self._client.extensions:
+            if isinstance(ext, PaymentExtension) and self.supports(ext.name):
+                plan = await ext.prepare_payment(self, current, options)
+                if plan is not None:
+                    plans.append((ext, plan))
+        if len(plans) > 1:
+            raise UCPError("More than one payment extension claimed the checkout")
+        if not plans and (payment is None or options):
+            raise UCPError(
+                "pay() needs `payment` (or options a negotiated payment extension accepts)"
+            )
+        ext, plan = plans[0] if plans else (None, None)
+        try:
+            result = await self.complete_checkout(
+                current.id,
+                payment=plan.payment if plan else payment or {},
+                version=current.version,
+                extension_fields=plan.extension_fields if plan else None,
+                idempotency_key=idempotency_key or payment_idempotency_key(current),
+                require_capability=ext.name if ext else None,
+            )
+        except UCPError as exc:
+            if ext and plan:
+                await ext.payment_settled(plan, result=None, error=exc)
+            raise
+        if ext and plan:
+            await ext.payment_settled(plan, result=result.data, error=None)
+        return result
+
+    # -- Order, Location, Ask -----------------------------------------------------------------
 
     async def get_order(self, order_id: str) -> UCPResponse[Order]:
-        """Retrieve an order by ID from this shop."""
-        return await self._client.get_order(self.host, order_id)
-
-
-DiscoveredShop = MerchantSession
-
-
-class UCPClient:
-    """Ergonomic agent-role client returning `MerchantSession` handles on `connect()`/`discover()`."""
-
-    def __init__(
-        self,
-        *,
-        agent_profile_url: str,
-        policy: HostPolicy | None = None,
-        allowed_hosts: Iterable[str] | None = None,
-        agent: AgentProfile | None = None,
-        timeout: float = 15.0,
-        profile_ttl_seconds: float = 3600.0,
-        clock: Callable[[], float] = time.monotonic,
-        http: httpx2.AsyncClient | None = None,
-        transports: dict[str, UCPTransport] | None = None,
-        signer: Signer | None = None,
-        circuit_breaker: CircuitBreaker | None = None,
-        extensions: Sequence[ClientExtension] = (),
-    ) -> None:
-        resolved_policy: HostPolicy = (
-            policy
-            if policy is not None
-            else (
-                AllowlistHostPolicy(allowed_hosts)
-                if allowed_hosts is not None
-                else SafeHTTPSHostPolicy()
-            )
-        )
-        resolved_agent = agent or AgentProfile(
-            profile_url=agent_profile_url,
-            supported_capabilities=DEFAULT_AGENT_CAPABILITIES | {ext.name for ext in extensions},
-        )
-        self.raw = CommerceClient(
-            policy=resolved_policy,
-            agent=resolved_agent,
-            timeout=timeout,
-            profile_ttl_seconds=profile_ttl_seconds,
-            clock=clock,
-            http=http,
-            transports=transports,
-            signer=signer,
-            circuit_breaker=circuit_breaker,
-            extensions=extensions,
+        """Fetch an order."""
+        return await self._run(
+            "get_order",
+            {"id": order_id},
+            lambda host, raw: parse_order(_unwrap(raw, "order"), merchant_host=host),
         )
 
-    async def __aenter__(self) -> UCPClient:
-        await self.raw.__aenter__()
-        return self
+    async def search_locations(self, **request: Any) -> UCPResponse[dict[str, Any]]:
+        """Search the merchant's locations (`LocationSearchRequest` fields as keywords)."""
+        return await self._run(
+            "search_locations",
+            {"location": request},
+            _document,
+            require_capability="dev.ucp.common.location.search",
+        )
 
-    async def __aexit__(self, *_: object) -> None:
-        await self.raw.aclose()
+    async def lookup_locations(
+        self, ids: Sequence[str], **request: Any
+    ) -> UCPResponse[dict[str, Any]]:
+        """Look up locations by ID."""
+        return await self._run(
+            "lookup_locations",
+            {"location": {"ids": list(ids), **request}},
+            _document,
+            require_capability="dev.ucp.common.location.lookup",
+        )
 
-    async def aclose(self) -> None:
-        """Close the underlying client session."""
-        await self.raw.aclose()
+    async def ask(self, query: str, **request: Any) -> UCPResponse[dict[str, Any]]:
+        """Ask the merchant a question (read-only: the answer is never evidence of an action)."""
+        return await self._run(
+            "ask_business",
+            {"ask": {"query": query, **request}},
+            _document,
+            require_capability="dev.ucp.common.ask",
+        )
 
-    async def connect(
-        self, shop_url_or_host: str, *, force_refresh: bool = False
-    ) -> MerchantSession:
-        """Discover a merchant, negotiate capabilities, and return a `MerchantSession`."""
-        host = shop_url_or_host.strip()
-        if "://" in host:
-            parsed = clean_url(host)
-            if parsed.scheme != "https" or not parsed.hostname:
-                raise UCPError(f"Shop URL must be HTTPS: {shop_url_or_host!r}")
-            host = parsed.hostname
-        profile = await self.raw.discover(host, force_refresh=force_refresh)
-        negotiated = negotiate_session(self.raw._agent, profile)
-        return MerchantSession(self.raw, profile, negotiated)
 
-    async def discover(
-        self, shop_url_or_host: str, *, force_refresh: bool = False
-    ) -> MerchantSession:
-        """Alias for `connect()` returning a `MerchantSession` handle."""
-        return await self.connect(shop_url_or_host, force_refresh=force_refresh)
+__all__ = ["MerchantSession", "UCPClient", "payment_idempotency_key"]

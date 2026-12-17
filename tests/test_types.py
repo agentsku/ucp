@@ -4,7 +4,8 @@ from ucp.core import UNSET, UCPMessage, UCPResponse, freeze_mapping
 
 def test_top_level_lazy_exports() -> None:
     assert ucp.UNSET is UNSET
-    assert hasattr(ucp.client, "CommerceClient")
+    assert hasattr(ucp.client, "MerchantSession") and hasattr(ucp.client, "PaymentExtension")
+    assert not hasattr(ucp.client, "CommerceClient")  # folded into UCPClient
     assert hasattr(ucp.client, "UCPClient")
     assert hasattr(ucp.protocol, "negotiate_session")
     assert not hasattr(ucp, "ap2")  # AP2 ships as the separate `ap2` extension package
