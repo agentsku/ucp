@@ -9,6 +9,22 @@ from pydantic import BaseModel, Field
 from ucp.core.money import Money
 
 
+class Barcode(BaseModel, frozen=True):
+    """A variant's barcode: `type` is the standard (UPC, EAN, GTIN, ISBN, JAN...)."""
+
+    type: str
+    value: str
+
+
+class Rating(BaseModel, frozen=True):
+    """A product's aggregate rating on the business's scale, with how many ratings it averages."""
+
+    value: float
+    scale_min: float = 1.0
+    scale_max: float
+    count: int | None = None
+
+
 class Variant(BaseModel, frozen=True):
     """A purchasable SKU/variant within a UCP catalog item."""
 
@@ -27,6 +43,8 @@ class Variant(BaseModel, frozen=True):
     requires_selling_plan: bool = False
     input_ids: tuple[str, ...] = ()
     image_url: str | None = None
+    barcodes: tuple[Barcode, ...] = ()
+    """The variant's barcodes, for matching the same item across stores."""
 
 
 class CatalogItem(BaseModel, frozen=True):
@@ -46,7 +64,13 @@ class CatalogItem(BaseModel, frozen=True):
     gift_card: bool = False
     url: str | None = None
     image_url: str | None = None
+    image_urls: tuple[str, ...] = ()
+    """Every https image of the product, in the business's order; `image_url` is the first."""
     variants: tuple[Variant, ...] = ()
+    rating: Rating | None = None
+    categories: tuple[str, ...] = ()
+    """Category values, in the business's own or a named taxonomy."""
+    tags: tuple[str, ...] = ()
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 

@@ -27,6 +27,7 @@ from ucp.protocol.discovery import (
     parse_merchant_profile,
 )
 from ucp.protocol.models import (
+    Barcode,
     Cart,
     CatalogItem,
     Checkout,
@@ -35,6 +36,7 @@ from ucp.protocol.models import (
     OrderFulfillmentEvent,
     OrderWebhookEvent,
     PaymentHandler,
+    Rating,
     Variant,
 )
 from ucp.protocol.policy import (
@@ -73,6 +75,7 @@ __all__ = [
     "SHOPPING_SERVICE",
     "AgentProfile",
     "AllowlistHostPolicy",
+    "Barcode",
     "CapabilityDescriptor",
     "Cart",
     "CatalogItem",
@@ -85,6 +88,7 @@ __all__ = [
     "OrderFulfillmentEvent",
     "OrderWebhookEvent",
     "PaymentHandler",
+    "Rating",
     "ReplayCache",
     "SafeHTTPSHostPolicy",
     "ServiceBinding",
