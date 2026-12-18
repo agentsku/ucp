@@ -145,3 +145,33 @@ def test_policies_keep_text_and_targets_and_drop_the_unusable() -> None:
         ("dev.ucp.shopping.policy.return", "**30 days**", ("$.products[1]",))
     ]
     assert parse_policies(None) == ()
+
+
+def test_catalog_items_keep_rating_media_categories_tags_and_barcodes() -> None:
+    from ucp.protocol import Barcode, Rating
+
+    raw = lookup_product(
+        media=[
+            {"type": "image", "url": "https://shop.example/a.webp"},
+            {"type": "video", "url": "https://shop.example/a.mp4"},
+            {"type": "image", "url": "https://shop.example/b.webp"},
+            {"type": "image", "url": "https://shop.example/a.webp"},
+        ],
+        rating={"value": 4.6, "scale_max": 5, "count": 213},
+        categories=[{"value": "Shoes > Running", "taxonomy": "merchant"}],
+        tags=["running", "cushioned"],
+    )
+    raw["variants"][0]["barcodes"] = [{"type": "UPC", "value": "195907000000"}]
+    item = parse_catalog_item(raw, merchant_host="shop.example")
+    assert item is not None
+    assert item.image_url == "https://shop.example/a.webp"
+    assert item.image_urls == ("https://shop.example/a.webp", "https://shop.example/b.webp")
+    assert item.rating == Rating(value=4.6, scale_min=1, scale_max=5, count=213)
+    assert item.categories == ("Shoes > Running",)
+    assert item.tags == ("running", "cushioned")
+    assert item.variants[0].barcodes == (Barcode(type="UPC", value="195907000000"),)
+    assert item.variants[1].barcodes == ()
+
+    bare = parse_catalog_item(lookup_product(), merchant_host="shop.example")
+    assert bare is not None
+    assert (bare.rating, bare.image_urls, bare.categories, bare.tags) == (None, (), (), ())

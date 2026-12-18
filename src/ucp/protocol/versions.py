@@ -12,12 +12,14 @@ from ucp.core.money import Money, normalize_currency
 from ucp.core.types import UCPMessage, UCPPolicy
 from ucp.jose import json_compact
 from ucp.protocol.models import (
+    Barcode,
     Cart,
     CatalogItem,
     Checkout,
     CheckoutLineItem,
     Order,
     OrderFulfillmentEvent,
+    Rating,
     Variant,
 )
 
@@ -73,17 +75,36 @@ def _plain_text(raw: Any) -> str:
     return " ".join(text.split())
 
 
+def _images(media: Any) -> tuple[str, ...]:
+    """The https image URLs among `media`, in order, each once."""
+    if not isinstance(media, list):
+        return ()
+    urls = (
+        str(url)
+        for item in media
+        if getattr(item, "type", None) in (None, "image")
+        and (url := getattr(item, "url", None))
+        and str(url).startswith("https://")
+    )
+    return tuple(dict.fromkeys(urls))
+
+
 def _first_image(media: Any) -> str | None:
-    if isinstance(media, list):
-        for item in media:
-            url = getattr(item, "url", None)
-            if (
-                getattr(item, "type", None) in (None, "image")
-                and url
-                and str(url).startswith("https://")
-            ):
-                return str(url)
-    return None
+    """The first https image URL among `media`, if any."""
+    images = _images(media)
+    return images[0] if images else None
+
+
+def _rating(raw: Any) -> Rating | None:
+    """A wire rating as a `Rating`, or None when there is none."""
+    if raw is None:
+        return None
+    return Rating(
+        value=raw.value,
+        scale_min=raw.scale_min if raw.scale_min is not None else 1.0,
+        scale_max=raw.scale_max,
+        count=raw.count,
+    )
 
 
 def parse_wire_money(raw: Any, default_currency: str = "USD") -> Money | None:
@@ -265,6 +286,7 @@ def _map_ucp_variant(v: Any, *, default_currency: str, parent_handle: str) -> Va
         availability=status or None,
         input_ids=inputs,
         image_url=_first_image(v.media),
+        barcodes=tuple(Barcode(type=b.type, value=b.value) for b in v.barcodes or ()),
     )
 
 
@@ -295,7 +317,11 @@ def parse_catalog_item(raw: dict[str, Any], *, merchant_host: str) -> CatalogIte
         description=_plain_text(p.description),
         url=str(p.url) if p.url else None,
         image_url=_first_image(p.media),
+        image_urls=_images(p.media),
         variants=variants,
+        rating=_rating(p.rating),
+        categories=tuple(c.value for c in p.categories or ()),
+        tags=tuple(p.tags or ()),
         metadata=dict(metadata) if isinstance(metadata := raw.get("metadata"), dict) else {},
     )
 
