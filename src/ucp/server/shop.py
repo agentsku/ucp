@@ -610,9 +610,9 @@ class MerchantServer:
     async def _decline(self, port: CheckoutPort, record: CheckoutRecord) -> dict[str, Any]:
         """Roll a declined attempt back to `incomplete`, then re-price and re-seal it (BUG-08).
 
-        The fresh offer carries new extension seals (for AP2 a new `merchant_authorization` and
-        nonce), so the buyer can retry with another instrument without an extra update, and the
-        consumed mandate can never be replayed. If re-pricing fails the checkout stays
+        The fresh offer carries new extension seals (for example a newly signed offer and nonce),
+        so the buyer can retry with another instrument without an extra update, and a consumed
+        authorization can never be replayed. If re-pricing fails the checkout stays
         `incomplete`.
         """
         rolled = await self._transition(port, record, "incomplete")

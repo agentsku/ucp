@@ -1,12 +1,12 @@
 # AGENTS.md — Design & Architecture Guidelines
 
 Guidelines for agents working on `ucp` (Python 3.15+, UCP `2026-08-25`).
-AP2 (`v0.2`) lives in the separate [`ap2`](https://github.com/agentsku/ap2) repository, which depends on `ucp`.
+Payment and other checkout extensions live in separate packages, which depend on `ucp`.
 
 ## 1. Hexagonal Architecture & Dependency Rule
 
 - Keep dependencies pointing inward: `core/`, `protocol/`, and `jose.py` **must not** import `transports/`, `server/`, `client/`, web frameworks, HTTP clients (`httpx2`/`httpcore2`), or concrete store/payment adapters.
-- `ucp` **must never import `ap2`** (or any other extension package). Extensions depend on `ucp`, never the reverse.
+- `ucp` **must never import an extension package**. Extensions depend on `ucp`, never the reverse.
 - Maintain zero application coupling: no hardcoded store logic, currencies, or storefront rules.
 - `MerchantApp` (`server/app.py`) is the merchant entry point: an ASGI 3.0 callable whose REST (`transports/rest.py`) and MCP (`transports/mcp.py`) routes feed the same `RequestPipeline` middleware chain (`server/middleware.py`) and `Shop` facade. Add a security gate as a new middleware, not as a branch in an existing one.
 - Operation → capability → port mapping lives only in `protocol/operations.py` (`OPERATION_CAPABILITIES`, `OPERATION_PORTS`); `READ_ONLY_OPERATIONS` (Location, Ask) run with `ctx.read_only=True` and must never change state.
@@ -49,4 +49,4 @@ AP2 (`v0.2`) lives in the separate [`ap2`](https://github.com/agentsku/ap2) repo
   uv run ty check
   uv run pytest
   ```
-- Maintain test coverage at or above the configured `95%` threshold. Test the extension registry with toy extensions, never with `ap2`.
+- Maintain test coverage at or above the configured `95%` threshold. Test the extension registry with toy extensions, never with a real extension package.

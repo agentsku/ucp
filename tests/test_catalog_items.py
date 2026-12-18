@@ -89,3 +89,59 @@ def test_metadata_is_kept_as_sent() -> None:
     plain = parse_catalog_item(lookup_product(), merchant_host="shop.example")
     assert plain is not None
     assert plain.metadata == {}
+
+
+def test_variant_availability_status_is_kept() -> None:
+    raw = lookup_product()
+    raw["variants"][0]["availability"] = {"available": True, "status": "preorder"}
+    raw["variants"][1]["availability"] = {"available": False}
+    item = parse_catalog_item(raw, merchant_host="shop.example")
+    assert item is not None
+    assert [(v.in_stock, v.availability) for v in item.variants] == [
+        (True, "preorder"),
+        (False, None),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("raw", "page"),
+    [
+        (None, None),
+        ("next", None),
+        ({"cursor": "c2", "has_next_page": True}, ("c2", True, None)),
+        ({"cursor": "c2"}, ("c2", True, None)),
+        ({"has_next_page": False, "total_count": 3}, (None, False, 3)),
+        ({"cursor": "", "has_next_page": "yes", "total_count": -1}, (None, False, None)),
+    ],
+)
+def test_pagination_parses_leniently(raw, page) -> None:
+    from ucp.core import Page
+
+    parsed = Page.parse(raw)
+    if page is None:
+        assert parsed is None
+    else:
+        assert parsed is not None
+        assert (parsed.cursor, parsed.has_next_page, parsed.total_count) == page
+
+
+def test_policies_keep_text_and_targets_and_drop_the_unusable() -> None:
+    from ucp.protocol import parse_policies
+
+    policies = parse_policies(
+        [
+            {
+                "type": "dev.ucp.shopping.policy.return",
+                "description": {"markdown": "**30 days**"},
+                "applies_to": ["$.products[1]"],
+            },
+            {"type": "com.example.policy.html_only", "description": {"html": "<b>x</b>"}},
+            {"type": "not reverse dns", "description": {"plain": "x"}},
+            {"description": {"plain": "no type"}},
+            "junk",
+        ]
+    )
+    assert [(p.type, p.description, p.applies_to) for p in policies] == [
+        ("dev.ucp.shopping.policy.return", "**30 days**", ("$.products[1]",))
+    ]
+    assert parse_policies(None) == ()

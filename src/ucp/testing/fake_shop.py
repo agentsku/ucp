@@ -342,7 +342,7 @@ def create_fake_shop(
 ) -> Shop:
     """Convenience factory returning a fully wired in-memory `Shop`.
 
-    `payment`, `keys`, and `extensions` let extension packages (e.g. `ap2`) swap in their own
+    `payment`, `keys`, and `extensions` let extension packages swap in their own
     payment port, merchant signer, and `CheckoutExtension`s.
     """
     catalog = FakeCatalogPort()
