@@ -1,8 +1,8 @@
 """Open/Closed checkout extension registry for `MerchantServer`.
 
 A `CheckoutExtension` is a UCP extension of `dev.ucp.shopping.checkout` that seals checkout
-offers and gates completion (for example AP2 mandates, `dev.ucp.common.payment.ap2_mandate`,
-shipped by the separate `ap2` package). The server stays extension-agnostic: it advertises the
+offers and gates completion (for example a payment extension requiring a signed buyer mandate,
+shipped as a separate package). The server stays extension-agnostic: it advertises the
 capability, lets the extension seal every offer it locks, lets it verify and authorize the
 completion instead of the plain `PaymentPort.authorize` call, and lets it attest the outcome
 (for example a signed receipt) on success and on rejection.
@@ -39,7 +39,7 @@ class CheckoutExtension(Protocol):
 
     @property
     def field(self) -> str:
-        """Checkout wire field owned by the extension (e.g. `ap2`), stripped on every change."""
+        """Checkout wire field owned by the extension, stripped on every change."""
         ...
 
     def validate(self, signer: Signer | None) -> None:

@@ -9,7 +9,7 @@ from pydantic import Field, TypeAdapter, ValidationError
 from ucp_sdk import models as ucp_models
 
 from ucp.core.money import Money, normalize_currency
-from ucp.core.types import UCPMessage
+from ucp.core.types import UCPMessage, UCPPolicy
 from ucp.jose import json_compact
 from ucp.protocol.models import (
     Cart,
@@ -26,6 +26,7 @@ SHOPPING_SERVICE = "dev.ucp.shopping"
 COMMON_SERVICE = "dev.ucp.common"
 
 _MESSAGE = TypeAdapter(ucp_models.Message)
+_POLICY = TypeAdapter(ucp_models.Policy)
 _PRODUCT = TypeAdapter(
     Annotated[
         ucp_models.FulfillmentDetailProduct
@@ -194,6 +195,34 @@ def parse_messages(raw: Any) -> tuple[UCPMessage, ...]:
     return tuple(out)
 
 
+def parse_policies(raw: Any) -> tuple[UCPPolicy, ...]:
+    """Parse UCP 2026-08-25 `policies` using `ucp_sdk.models`. A policy is kept when it is valid
+    and has a plain or markdown description; one with only HTML is dropped, since agents present
+    policies as text."""
+    if not isinstance(raw, list):
+        return ()
+    out: list[UCPPolicy] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        try:
+            policy = _POLICY.validate_python(item)
+        except ValidationError:
+            continue
+        text = (policy.description.plain or policy.description.markdown or "").strip()
+        if not text:
+            continue
+        out.append(
+            UCPPolicy(
+                type=str(policy.type),
+                description=text,
+                url=str(policy.url) if policy.url else None,
+                applies_to=tuple(policy.applies_to or ()),
+            )
+        )
+    return tuple(out)
+
+
 def _input_ids(raw: Any) -> tuple[str, ...]:
     """The request ids a lookup variant's `inputs` correlate it with.
 
@@ -223,6 +252,7 @@ def _map_ucp_variant(v: Any, *, default_currency: str, parent_handle: str) -> Va
     title = _plain_text(v.title)
     avail = v.availability
     in_stock = avail.available is True if avail is not None else True
+    status = avail.status if avail is not None and isinstance(avail.status, str) else None
     inputs = _input_ids(getattr(v, "inputs", None))
     return Variant(
         sku_id=v.id,
@@ -232,6 +262,7 @@ def _map_ucp_variant(v: Any, *, default_currency: str, parent_handle: str) -> Va
         price=price,
         compare_at=parse_wire_money(v.list_price, price.currency),
         in_stock=in_stock,
+        availability=status or None,
         input_ids=inputs,
         image_url=_first_image(v.media),
     )

@@ -47,8 +47,8 @@ class UCPError(RuntimeError):
 
     `code` is a JSON-RPC/HTTP numeric code when available; `reason` is a UCP error code string
     such as `version_unsupported`, `signature_invalid`, `digest_mismatch`, or `mandate_required`.
-    `details` holds extension blocks returned beside `messages` in the error body (for example an
-    AP2 rejection receipt under `ap2`); it must never contain caller input. `severity` is the UCP
+    `details` holds extension blocks returned beside `messages` in the error body (for example a
+    payment extension's signed rejection receipt); it must never contain caller input. `severity` is the UCP
     message severity; by default retryable statuses (409/425/429/502/503/504) are `recoverable`
     and everything else `unrecoverable`. `public_message` is the redacted text sent on the wire.
     """

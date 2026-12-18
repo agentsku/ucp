@@ -59,6 +59,7 @@ from ucp.protocol.versions import (
     parse_checkout,
     parse_messages,
     parse_order,
+    parse_policies,
 )
 from ucp.protocol.webhooks import (
     sign_order_webhook,
@@ -104,6 +105,7 @@ __all__ = [
     "parse_merchant_profile",
     "parse_messages",
     "parse_order",
+    "parse_policies",
     "precheck_request",
     "sign_order_webhook",
     "sign_request",

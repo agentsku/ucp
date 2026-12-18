@@ -11,8 +11,8 @@ Async client, hexagonal merchant server, stateless MCP & REST transports, RFC 94
 Signatures, SSRF-safe discovery, and an Open/Closed **extension registry** — with zero application
 coupling (no hardcoded stores, currencies, or storefront rules).
 
-Payment extensions ship as separate packages. AP2 mandates (`dev.ucp.common.payment.ap2_mandate`)
-live in [`ap2`](https://github.com/agentsku/ap2), which depends on `ucp`; `ucp` never depends on it.
+Payment and other checkout extensions ship as separate packages that depend on `ucp`; `ucp` never
+depends on them.
 
 ---
 
@@ -52,7 +52,7 @@ app = MerchantApp(
     audit=audit_store,  # optional
     checkout=checkout_port,  # stateful ports: checkout, payment, outbox
     payment=payment_port,
-    extensions=[...],  # CheckoutExtensions, e.g. ap2.ucp.AP2Extension
+    extensions=[...],  # CheckoutExtensions from extension packages
     trusted_proxies=["10.0.0.0/8"],  # only these peers may set X-Forwarded-Host/-Proto
 )
 
@@ -106,9 +106,9 @@ the session's `config.delegate`. `ucp.transports.embedded` has the pure helpers 
 - A completion retried while the checkout is `complete_in_progress` (for example after a
   gateway timeout) reconciles the recorded attempt through `PaymentPort.status` instead of
   failing with `409`; nothing is charged twice.
-- A declined payment rolls the checkout back and re-offers it: it is re-priced and re-sealed (for
-  AP2 a new nonce and `merchant_authorization`), so the buyer can retry with another instrument
-  and the spent mandate is useless. If re-pricing fails the checkout stays `incomplete`.
+- A declined payment rolls the checkout back and re-offers it: it is re-priced and re-sealed by its
+  extensions (for example a newly signed offer and nonce), so the buyer can retry with another
+  instrument and a spent authorization is useless. If re-pricing fails the checkout stays `incomplete`.
 - An order `webhook_url` must be on the caller's own host (or a subdomain). `dispatch_outbox`
   delivers through the SSRF-guarded client, never follows redirects, never reads response
   bodies, and runs at most `concurrency` deliveries at once.
@@ -125,7 +125,7 @@ async with UCPClient(
     agent_profile_url="https://agent.example/.well-known/ucp",
     signer=agent_signing_key,
     allowed_hosts=["shop.example"],
-    extensions=[...],  # ClientExtensions, e.g. ap2.ucp.AP2ClientExtension()
+    extensions=[...],  # ClientExtensions from extension packages
 ) as client:
     shop = await client.connect("https://shop.example")
     catalog = await shop.search_catalog(query="sneakers")
@@ -152,7 +152,7 @@ async with UCPClient(
 
 `MerchantSession` also has `search_locations()`, `lookup_locations()` and `ask()` for the
 read-only `dev.ucp.common` capabilities. Extensions that implement
-`ucp.client.PaymentExtension` (for example `ap2.ucp.AP2ClientExtension`) build the completion
+`ucp.client.PaymentExtension` build the completion
 inside `pay()` from its keyword options. The client fetches merchant profiles through the
 SSRF-guarded fetcher, which caches them and allows at most `max_misses_per_host` outbound
 fetches per host per minute.
@@ -212,7 +212,7 @@ flowchart TB
     Agent --> Transports
     Transports --> Pipeline["server: MerchantApp → RequestPipeline (middleware chain)"]
     Pipeline --> Shop["server: MerchantServer (ownership, CAS, locks)"]
-    Shop --> Ext["CheckoutExtensions (e.g. ap2)"]
+    Shop --> Ext["CheckoutExtensions"]
     Shop --> Core["protocol & core & jose (ucp-sdk models)"]
     Shop --> Ports["Ports: Catalog, Cart, Checkout, Order, Payment, Signer, Idempotency, Audit, Outbox"]
     Ports --> Adapters["Store, Payment, KMS & DB Adapters"]

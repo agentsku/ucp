@@ -1,12 +1,12 @@
 """Open/Closed agent-side extension hooks for `UCPClient`.
 
 A `ClientExtension` declares a capability in the agent profile and verifies every response
-to an operation it cares about against the merchant's published `keys[]` (for example the
-AP2 `ap2.merchant_authorization` check shipped by the separate `ap2` package). Raising
+to an operation it cares about against the merchant's published `keys[]` (for example a
+payment extension checking the merchant's signature on an offer). Raising
 `UCPError(reason="key_not_found")` makes the client refresh `/.well-known/ucp` once and retry.
 
 A `PaymentExtension` additionally builds the completion of checkouts it recognizes, which is
-what makes `MerchantSession.pay()` a single call (AP2 signs its mandates there).
+what makes `MerchantSession.pay()` a single call (a mandate-based extension signs there).
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ class PaymentPlan:
     payment: dict[str, Any]
     """The `payment` object (`instruments`, ...) of the completion request."""
     extension_fields: dict[str, dict[str, Any]] = field(default_factory=dict)
-    """Extension blocks added to the completion (e.g. `{"ap2": {"checkout_mandate": ...}}`)."""
+    """Extension blocks added to the completion, by wire field (e.g. `{"<field>": {...}}`)."""
     state: Any = None
     """Opaque extension state handed back to `payment_settled`."""
 

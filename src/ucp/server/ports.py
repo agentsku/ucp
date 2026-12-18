@@ -71,7 +71,7 @@ class CheckoutRecord:
     locked: frozenset[str] = frozenset()
     """Names of `CheckoutExtension`s that security-lock completion of this checkout."""
     seals: frozendict[str, str] = frozendict()
-    """Private extension seals by extension name (e.g. the AP2 `checkout_jwt`)."""
+    """Private extension seals by extension name (e.g. a signed offer a payment extension keeps)."""
     payment_key: str | None = None
     pending_order: dict[str, Any] | None = None
 

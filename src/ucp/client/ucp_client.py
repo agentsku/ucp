@@ -24,7 +24,7 @@ from ucp.client.extensions import ClientExtension, PaymentExtension, PaymentPlan
 from ucp.client.profile_fetcher import SafeProfileFetcher, make_guarded_client
 from ucp.client.resilience import CircuitBreaker
 from ucp.core.errors import UCPError
-from ucp.core.types import UNSET, UCPResponse
+from ucp.core.types import UNSET, Page, UCPResponse
 from ucp.jose import Signer
 from ucp.protocol.discovery import (
     DEFAULT_AGENT_CAPABILITIES,
@@ -42,6 +42,7 @@ from ucp.protocol.versions import (
     parse_checkout,
     parse_messages,
     parse_order,
+    parse_policies,
 )
 from ucp.transports._http_common import UCPTransport
 from ucp.transports.mcp import MCPTransport
@@ -279,6 +280,8 @@ class MerchantSession:
             data=parse(self.host, raw),
             version=self.version,
             messages=parse_messages(raw.get("messages")),
+            page=Page.parse(raw.get("pagination")),
+            policies=parse_policies(raw.get("policies")),
         )
 
     async def call_tool(
@@ -436,7 +439,7 @@ class MerchantSession:
         extension_fields: Mapping[str, Mapping[str, Any]] | None = None,
         require_capability: str | None = None,
     ) -> UCPResponse[Checkout]:
-        """Complete a checkout, adding extension blocks (e.g. `ap2`) to the request body."""
+        """Complete a checkout, adding extension blocks to the request body."""
         checkout: dict[str, Any] = {
             **{k: dict(v) for k, v in (extension_fields or {}).items()},
             "payment": payment,
@@ -470,7 +473,7 @@ class MerchantSession:
         """Complete a checkout in one call.
 
         Refreshes the checkout, requires `ready_for_complete`, and lets the negotiated
-        `PaymentExtension` that governs it (for example AP2) build the payment and its
+        `PaymentExtension` that governs it build the payment and its
         extension fields from `options`. Otherwise `payment` is sent as given. The completion
         uses a deterministic idempotency key, so retrying the same offer cannot charge twice.
         """

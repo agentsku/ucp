@@ -19,6 +19,10 @@ class Variant(BaseModel, frozen=True):
     price: Money
     compare_at: Money | None = None
     in_stock: bool = True
+    availability: str | None = None
+    """The store's availability status, e.g. `in_stock`, `backorder`, `preorder`, `out_of_stock`
+    or `discontinued` (an open vocabulary); None when it gave none. `in_stock` says whether the
+    variant can be bought at all, this says how: a preorder can be bought, but ships later."""
     requires_shipping: bool = True
     requires_selling_plan: bool = False
     input_ids: tuple[str, ...] = ()

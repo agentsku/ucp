@@ -1,4 +1,4 @@
-"""Thin JOSE facade shared by UCP and AP2, built on `joserfc` and `rfc8785`.
+"""Thin JOSE facade shared by UCP and its extensions, built on `joserfc` and `rfc8785`.
 
 Restricts keys to EC P-256/P-384/P-521 and OKP Ed25519 (ES256/ES384/ES512/EdDSA) and adds
 the small helpers the protocols need: strict base64url, JWK Set parsing and selection by `kid`,

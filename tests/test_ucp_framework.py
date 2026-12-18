@@ -4,6 +4,7 @@ import httpx2
 import pytest
 
 from ucp.client import UCPClient
+from ucp.core import Page, UCPPolicy
 from ucp.protocol import AgentProfile, AllowlistHostPolicy, UCPError
 from ucp.testing import fake_payment
 from ucp.transports import MCPTransport, RESTTransport
@@ -254,7 +255,20 @@ async def test_update_checkout_over_rest_respects_unset_sentinel() -> None:
         if request.url.path == "/ucp/catalog/search":
             assert request.method == "POST"
             assert json.loads(request.content) == {"query": "shoe", "pagination": {"limit": 20}}
-            return httpx2.Response(200, json={"products": [_spec_product("p1", "Shoe")]})
+            return httpx2.Response(
+                200,
+                json={
+                    "products": [_spec_product("p1", "Shoe")],
+                    "pagination": {"cursor": "c2", "has_next_page": True, "total_count": 41},
+                    "policies": [
+                        {
+                            "type": "dev.ucp.shopping.policy.return",
+                            "description": {"plain": "Final sale: no returns."},
+                            "url": "https://shop.example/returns",
+                        }
+                    ],
+                },
+            )
         assert request.method == "PUT"
         assert request.headers["Idempotency-Key"]
         seen_payloads.append(json.loads(request.content))
@@ -268,6 +282,14 @@ async def test_update_checkout_over_rest_respects_unset_sentinel() -> None:
         )
         search = await (await client.connect("shop.example")).search_catalog("shoe")
         assert len(search.data) == 1
+        assert search.page == Page(cursor="c2", has_next_page=True, total_count=41)
+        assert search.policies == (
+            UCPPolicy(
+                type="dev.ucp.shopping.policy.return",
+                description="Final sale: no returns.",
+                url="https://shop.example/returns",
+            ),
+        )
 
         res = await (await client.connect("shop.example")).update_checkout(
             "chk-1",

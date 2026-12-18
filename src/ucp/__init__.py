@@ -1,7 +1,7 @@
 """Python 3.15+ runtime for the Universal Commerce Protocol (UCP 2026-08-25).
 
-Extensions such as AP2 mandates (`dev.ucp.common.payment.ap2_mandate`) ship separately and plug
-in through `ucp.server.CheckoutExtension` and `ucp.client.ClientExtension`.
+Extensions, such as a payment extension that seals offers and gates completion, ship as separate
+packages and plug in through `ucp.server.CheckoutExtension` and `ucp.client.ClientExtension`.
 """
 
 from ucp.core import UNSET, Money, RequestContext, UCPMessage, UCPResponse
