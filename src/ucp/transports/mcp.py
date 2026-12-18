@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from importlib import metadata
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -237,7 +237,7 @@ class MCPBinding:
         self.schemas = {
             name: input_schema(name, extension_fields=pipe.shop.extension_fields())
             for name in ROUTES
-            if getattr(pipe.shop, OPERATION_PORTS[name], None) is not None
+            if getattr(pipe.shop.ports, OPERATION_PORTS[name], None) is not None
         }
 
     def _discover_result(self) -> dict[str, Any]:
@@ -280,24 +280,14 @@ class MCPBinding:
         headers: Mapping[str, str],
         modern: bool,
     ) -> tuple[dict[str, Any], dict[str, str]]:
+        """Run one `tools/call` through the pipeline: the tool's result, or its UCP error as an
+        `isError` result, and the response headers the pipeline set."""
         from ucp.server.pipeline import PipelineRequest
 
-        name = params.get("name")
-        args = params.get("arguments")
-        if args is None:
-            args = {}
-        if not isinstance(name, str) or name not in self.schemas or not isinstance(args, dict):
-            return _jsonrpc_error(req_id, -32602, "Invalid tool request"), {}
-        meta = args.get("meta", {})
-        if not isinstance(meta, dict):
-            return _jsonrpc_error(req_id, -32602, "Invalid tool request"), {}
-        key = headers.get("idempotency-key")
-        if key is not None and meta.get("idempotency-key", key) != key:
-            return _jsonrpc_error(req_id, -32602, "Conflicting idempotency keys"), {}
-        resolved_key = meta.get("idempotency-key", key)
-        if resolved_key is not None and not isinstance(resolved_key, str):
-            return _jsonrpc_error(req_id, -32602, "Invalid idempotency key"), {}
-
+        try:
+            name, args, key = self._tool_request(params, headers)
+        except ValueError as exc:
+            return _jsonrpc_error(req_id, -32602, str(exc)), {}
         try:
             resp = await self.pipe.handle(
                 PipelineRequest(
@@ -307,137 +297,151 @@ class MCPBinding:
                     headers=headers,
                     raw_body=raw,
                     payload=args,
-                    idempotency_key=resolved_key,
+                    idempotency_key=key,
                 )
             )
         except UCPError as exc:
-            err_result: dict[str, Any] = {
+            result: dict[str, Any] = {
                 "isError": True,
                 "structuredContent": {"status": exc.http_status or 400, **ucp_error_payload(exc)},
                 "content": [{"type": "text", "text": exc.public_message}],
             }
-            if modern:
-                err_result["resultType"] = "complete"
-            return {"jsonrpc": "2.0", "id": req_id, "result": err_result}, {}
-
-        ok_result: dict[str, Any] = {
+            return _tool_reply(req_id, result, modern), {}
+        result = {
             "structuredContent": resp.body,
             "content": [{"type": "text", "text": json_compact(resp.body).decode("utf-8")}],
         }
-        if modern:
-            ok_result["resultType"] = "complete"
-        return {"jsonrpc": "2.0", "id": req_id, "result": ok_result}, dict(resp.headers)
+        return _tool_reply(req_id, result, modern), dict(resp.headers)
+
+    def _tool_request(
+        self, params: Mapping[str, Any], headers: Mapping[str, str]
+    ) -> tuple[str, dict[str, Any], str | None]:
+        """A `tools/call`'s tool name, arguments and idempotency key (header or `meta`, which
+        must agree); ValueError with the JSON-RPC message when they are invalid."""
+        name = params.get("name")
+        args = params.get("arguments")
+        args = {} if args is None else args
+        if not isinstance(name, str) or name not in self.schemas or not isinstance(args, dict):
+            raise ValueError("Invalid tool request")
+        meta = args.get("meta", {})
+        if not isinstance(meta, dict):
+            raise ValueError("Invalid tool request")
+        header_key = headers.get("idempotency-key")
+        if header_key is not None and meta.get("idempotency-key", header_key) != header_key:
+            raise ValueError("Conflicting idempotency keys")
+        key = meta.get("idempotency-key", header_key)
+        if key is not None and not isinstance(key, str):
+            raise ValueError("Invalid idempotency key")
+        return name, args, key
+
+    def _check_origin(self, headers: Mapping[str, str]) -> None:
+        """Refuse a browser Origin other than the endpoint's own (DNS-rebinding guard)."""
+        origin = headers.get("origin")
+        if origin is None:
+            return
+        try:
+            authority = normalize_authority(origin, default_scheme=self._scheme)
+        except UCPError:
+            authority = ""
+        if authority != self._authority:
+            raise _Rejected(403, _jsonrpc_error(None, -32600, "Forbidden Origin"))
+
+    async def _reply(
+        self,
+        method: str,
+        req_id: Any,
+        params: dict[str, Any],
+        *,
+        raw: bytes,
+        scope: Scope,
+        headers: Mapping[str, str],
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+        """The JSON-RPC reply to `method`, and extra response headers."""
+        modern = _is_modern_mcp(headers, params)
+        if method == "tools/call":
+            return await self._call_tool(
+                req_id=req_id,
+                params=params,
+                raw=raw,
+                url=scope["ucp.url"],
+                headers=headers,
+                modern=modern,
+            )
+        results: dict[str, Callable[[], dict[str, Any]]] = {
+            "server/discover": self._discover_result,
+            "initialize": lambda: self._initialize_result(params),
+            "ping": dict,
+            "tools/list": lambda: self._list_tools_result(modern=modern),
+        }
+        result = results.get(method)
+        if result is None:
+            return _jsonrpc_error(req_id, -32601, f"Method not found: {method}"), {}
+        return {"jsonrpc": "2.0", "id": req_id, "result": result()}, {}
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Serve one stateless MCP JSON-RPC request (Origin, routing headers and body checked)."""
         headers: dict[str, str] = scope["ucp.headers"]
-        origin = headers.get("origin")
-        if origin is not None:
-            try:
-                origin_auth = normalize_authority(origin, default_scheme=self._scheme)
-            except UCPError:
-                origin_auth = ""
-            if origin_auth != self._authority:
-                await send_json_response(
-                    send,
-                    _jsonrpc_error(None, -32600, "Forbidden Origin"),
-                    status=403,
-                    headers={"cache-control": "no-store"},
+        try:
+            self._check_origin(headers)
+            raw = await read_asgi_body(receive, max_bytes=self.pipe.config.max_body_bytes)
+            msg = _message(raw)
+            if "id" not in msg:
+                await send_asgi_response(
+                    send, status=202, body=b"", headers={"cache-control": "no-store"}
                 )
                 return
-
-        raw = await read_asgi_body(receive, max_bytes=self.pipe.config.max_body_bytes)
-        try:
-            msg = json_strict(raw)
-        except ValueError:
+            req_id, method, params = msg["id"], msg["method"], _params(msg)
+            if (mismatch := _routing_header_mismatch(headers, method, params)) is not None:
+                raise _Rejected(400, _jsonrpc_error(req_id, -32600, mismatch))
+        except _Rejected as rejected:
             await send_json_response(
-                send,
-                _jsonrpc_error(None, -32700, "Parse error"),
-                status=400,
-                headers={"cache-control": "no-store"},
+                send, rejected.body, status=rejected.status, headers={"cache-control": "no-store"}
             )
             return
-
-        if (
-            not isinstance(msg, dict)
-            or msg.get("jsonrpc") != "2.0"
-            or not isinstance(msg.get("method"), str)
-            or not msg["method"]
-        ):
-            bad_id = msg.get("id") if isinstance(msg, dict) else None
-            await send_json_response(
-                send,
-                _jsonrpc_error(bad_id, -32602, "Invalid request"),
-                status=400,
-                headers={"cache-control": "no-store"},
-            )
-            return
-
-        if "id" not in msg:
-            await send_asgi_response(
-                send, status=202, body=b"", headers={"cache-control": "no-store"}
-            )
-            return
-
-        req_id = msg["id"]
-        raw_params = msg.get("params")
-        if raw_params is not None and not isinstance(raw_params, dict):
-            await send_json_response(
-                send,
-                _jsonrpc_error(req_id, -32602, "Invalid params"),
-                status=400,
-                headers={"cache-control": "no-store"},
-            )
-            return
-        params: dict[str, Any] = raw_params or {}
-        method: str = msg["method"]
-        if (mismatch := _routing_header_mismatch(headers, method, params)) is not None:
-            await send_json_response(
-                send,
-                _jsonrpc_error(req_id, -32600, mismatch),
-                status=400,
-                headers={"cache-control": "no-store"},
-            )
-            return
-        modern = _is_modern_mcp(headers, params)
-        extra_headers: dict[str, str] = {}
-
-        match method:
-            case "server/discover":
-                reply: dict[str, Any] = {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": self._discover_result(),
-                }
-            case "initialize":
-                reply = {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": self._initialize_result(params),
-                }
-            case "ping":
-                reply = {"jsonrpc": "2.0", "id": req_id, "result": {}}
-            case "tools/list":
-                reply = {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": self._list_tools_result(modern=modern),
-                }
-            case "tools/call":
-                reply, extra_headers = await self._call_tool(
-                    req_id=req_id,
-                    params=params,
-                    raw=raw,
-                    url=scope["ucp.url"],
-                    headers=headers,
-                    modern=modern,
-                )
-            case _:
-                reply = _jsonrpc_error(req_id, -32601, f"Method not found: {method}")
-
-        await send_json_response(
-            send,
-            reply,
-            status=200,
-            headers={"cache-control": "no-store", **extra_headers},
+        reply, extra_headers = await self._reply(
+            method, req_id, params, raw=raw, scope=scope, headers=headers
         )
+        await send_json_response(
+            send, reply, status=200, headers={"cache-control": "no-store", **extra_headers}
+        )
+
+
+class _Rejected(Exception):
+    """A request refused before dispatch: the HTTP status and JSON-RPC error to send."""
+
+    def __init__(self, status: int, body: dict[str, Any]) -> None:
+        super().__init__(status)
+        self.status = status
+        self.body = body
+
+
+def _message(raw: bytes) -> dict[str, Any]:
+    """The request's JSON-RPC message, or `_Rejected` when it isn't valid JSON-RPC 2.0."""
+    try:
+        msg = json_strict(raw)
+    except ValueError:
+        raise _Rejected(400, _jsonrpc_error(None, -32700, "Parse error")) from None
+    if (
+        not isinstance(msg, dict)
+        or msg.get("jsonrpc") != "2.0"
+        or not isinstance(msg.get("method"), str)
+        or not msg["method"]
+    ):
+        bad_id = msg.get("id") if isinstance(msg, dict) else None
+        raise _Rejected(400, _jsonrpc_error(bad_id, -32602, "Invalid request"))
+    return msg
+
+
+def _params(msg: Mapping[str, Any]) -> dict[str, Any]:
+    """The message's `params` object (empty when absent), or `_Rejected` when not an object."""
+    params = msg.get("params")
+    if params is not None and not isinstance(params, dict):
+        raise _Rejected(400, _jsonrpc_error(msg["id"], -32602, "Invalid params"))
+    return params or {}
+
+
+def _tool_reply(req_id: Any, result: dict[str, Any], modern: bool) -> dict[str, Any]:
+    """A `tools/call` reply; MCP 2026-07-28 results carry `resultType`."""
+    if modern:
+        result = {**result, "resultType": "complete"}
+    return {"jsonrpc": "2.0", "id": req_id, "result": result}

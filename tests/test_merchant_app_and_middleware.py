@@ -121,7 +121,7 @@ async def test_decorated_merchant_app_serves_discovery_and_signed_operations():
     assert found["products"]
     cart = await _invoke(app, agent, "create_cart", {"cart": {"line_items": []}})
     assert (await _invoke(app, agent, "get_cart", {"id": cart["id"]}))["id"] == cart["id"]
-    assert app.shop.cart is not None and app.pipeline is app.pipeline
+    assert app.shop.ports.cart is not None and app.pipeline is app.pipeline
 
 
 async def test_merchant_app_registration_rules():
@@ -145,7 +145,7 @@ async def test_merchant_app_registration_rules():
     orders.get_order(search)
     orders.put_order(search)
     orders.order_permalink(lambda order_id, ctx: f"{BASE}/orders/{order_id}")
-    port = orders.shop.order
+    port = orders.shop.ports.order
     assert port is not None and port.permalink("o1", None) == f"{BASE}/orders/o1"  # ty: ignore[invalid-argument-type]
     with pytest.raises(RuntimeError, match="before the app serves"):
         orders.get_cart(search)

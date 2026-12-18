@@ -180,8 +180,8 @@ async def test_extension_is_advertised_and_seals_every_offer() -> None:
     assert done["status"] == "completed"
     assert done["lock"] == {"receipt": f"completed:{created['id']}"}
     assert len(ext.authorized) == 1
-    assert shop.checkout is not None
-    record = await shop.checkout.load(created["id"], CTX)
+    assert shop.ports.checkout is not None
+    record = await shop.ports.checkout.load(created["id"], CTX)
     assert record.locked == frozenset({LOCK}) and not record.seals
 
 
@@ -191,7 +191,9 @@ async def test_locked_checkout_fails_closed_without_its_extension() -> None:
     """
     first = create_fake_shop(extensions=[LockExtension(always=True)])
     created = await first.handle_operation("create_checkout", CREATE, CTX)
-    restarted = Shop(checkout=first.checkout, payment=first.payment, keys=first.keys)
+    restarted = Shop(
+        checkout=first.ports.checkout, payment=first.ports.payment, keys=first.ports.keys
+    )
     with pytest.raises(UCPError) as err:
         await restarted.handle_operation(
             "complete_checkout", {"id": created["id"], "checkout": {"payment": fake_payment()}}, CTX
@@ -282,8 +284,8 @@ async def test_create_fake_shop_accepts_custom_ports() -> None:
     payment = FakePaymentPort(mode="pending")
     keys = KeyRing(LocalSigner.generate(kid="custom"))
     shop = create_fake_shop(payment=payment, keys=keys)
-    assert shop.payment is payment and shop.keys is keys
-    assert create_fake_shop(with_payment=False).payment is None
+    assert shop.ports.payment is payment and shop.ports.keys is keys
+    assert create_fake_shop(with_payment=False).ports.payment is None
     catalog = FakeCatalogPort()
     assert Shop(checkout=FakeCheckoutPort(catalog)).extensions == ()
 
@@ -385,7 +387,7 @@ async def test_client_extension_verifies_responses_and_refreshes_keys_once() -> 
         session = await client.connect("shop.example")
         assert isinstance(session, MerchantSession)
         assert session.supports(LOCK)
-        done = await session.complete_checkout(
+        done = await session.checkouts.complete(
             "chk-1",
             payment=fake_payment("p"),
             extension_fields={"lock": {"token": "tok"}},
@@ -398,7 +400,7 @@ async def test_client_extension_verifies_responses_and_refreshes_keys_once() -> 
 
         ext.failures = ["signature_invalid"]
         with pytest.raises(UCPError, match="extension rejected"):
-            await session.get_checkout("chk-1")
+            await session.checkouts.get("chk-1")
 
 
 async def test_client_requires_negotiated_capability() -> None:
@@ -415,7 +417,7 @@ async def test_client_requires_negotiated_capability() -> None:
             http=http,
         )
         with pytest.raises(UCPError, match=f"did not negotiate {LOCK}"):
-            await (await client.connect("shop.example")).complete_checkout(
+            await (await client.connect("shop.example")).checkouts.complete(
                 "chk-1", payment=fake_payment(), require_capability=LOCK
             )
         profile = await client.profile("shop.example")
@@ -428,9 +430,9 @@ async def test_completion_requires_the_persisted_seal() -> None:
     ext = LockExtension(always=True)
     shop = create_fake_shop(extensions=[ext])
     created = await shop.handle_operation("create_checkout", CREATE, CTX)
-    assert shop.checkout is not None
-    record = await shop.checkout.load(created["id"], CTX)
-    await shop.checkout.save(
+    assert shop.ports.checkout is not None
+    record = await shop.ports.checkout.load(created["id"], CTX)
+    await shop.ports.checkout.save(
         replace(record, seals=frozendict()), expected_version=record.snapshot["version"]
     )
     with pytest.raises(UCPError, match="Lock token required"):

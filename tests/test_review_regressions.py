@@ -92,15 +92,15 @@ async def test_order_recovery_and_scoped_cart():
         async def put(self, order, ctx):
             raise StoreUnavailableError()
 
-    shop.order = Offline()
+    shop.ports.order = Offline()
     chk = await shop.handle_operation("create_checkout", CREATE, CTX)
     with pytest.raises(StoreUnavailableError):
         await shop.handle_operation(
             "complete_checkout", {"id": chk["id"], "checkout": {"payment": fake_payment()}}, CTX
         )
-    shop.order = FakeOrderPort()
+    shop.ports.order = FakeOrderPort()
     completed = await shop.reconcile_checkout(chk["id"])
-    assert (await shop.order.get(completed["order"]["id"], CTX))["checkout_id"] == chk["id"]
+    assert (await shop.ports.order.get(completed["order"]["id"], CTX))["checkout_id"] == chk["id"]
 
 
 async def test_leases_and_audit_failure():
@@ -315,7 +315,7 @@ async def test_encoded_order_id_is_signed_and_routed_once():
     agent = FakeAgentIdentity.create()
     shop = create_fake_shop()
     oid = "abc xyz %2F"
-    shop.order = FakeOrderPort(
+    shop.ports.order = FakeOrderPort(
         {oid: {"id": oid, "checkout_id": "c1"}}, owner=RequestContext(agent.profile_url)
     )
     profiles = StaticProfileFetcher()
@@ -327,7 +327,7 @@ async def test_encoded_order_id_is_signed_and_routed_once():
             "id"
         ] == oid
         with pytest.raises(UCPError) as error:
-            await (await client.connect("shop.example")).get_order("unknown")
+            await (await client.connect("shop.example")).orders.get("unknown")
         assert error.value.messages and error.value.http_status == 404
         other = UCPClient(
             agent_profile_url=agent.profile_url,
@@ -335,11 +335,11 @@ async def test_encoded_order_id_is_signed_and_routed_once():
             signer=LocalSigner.generate(kid=agent.key.kid),
         )
         with pytest.raises(UCPError) as error:
-            await (await other.connect("shop.example")).get_order(oid)
+            await (await other.connect("shop.example")).orders.get(oid)
         assert error.value.http_status == 401
         for unsafe in ("../checkout-sessions/c1/cancel", "a/b", "..", "a\\b", "a\x00b"):
             with pytest.raises(UCPError, match="safe 'id'"):
-                await (await client.connect("shop.example")).get_order(unsafe)
+                await (await client.connect("shop.example")).orders.get(unsafe)
 
 
 async def test_breaker_timeout_and_cancellation():
@@ -366,17 +366,17 @@ async def test_breaker_timeout_and_cancellation():
         )
         merchant = await client.discover(BASE)
         with pytest.raises(UCPError):
-            await merchant.search_catalog("a")
+            await merchant.catalog.search("a")
         assert breaker.is_open(merchant.host)
         clock.advance(2)
         mode = "cancel"
-        task = asyncio.create_task(merchant.search_catalog("a"))
+        task = asyncio.create_task(merchant.catalog.search("a"))
         await asyncio.wait_for(started.wait(), 1)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
         mode = "ok"
-        assert not (await merchant.search_catalog("a")).data
+        assert not (await merchant.catalog.search("a")).data
 
 
 async def test_pipeline_storage_and_internal_errors_are_redacted():

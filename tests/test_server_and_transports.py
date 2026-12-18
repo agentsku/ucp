@@ -65,28 +65,28 @@ async def test_end_to_end_mcp_and_rest_server_with_ucp_client() -> None:
             assert discovered.profile.binding_for(expected_transport) is not None
             assert discovered.supports("dev.ucp.shopping.catalog")
 
-            items = await discovered.search_catalog("sneakers")
+            items = await discovered.catalog.search("sneakers")
             assert len(items.data) == 1
             sku = items.data[0].variants[0].sku_id
 
-            product = await discovered.get_product(items.data[0].item_id)
+            product = await discovered.catalog.product(items.data[0].item_id)
             assert product.data is not None
-            batch = await discovered.lookup_catalog_items([items.data[0].item_id])
+            batch = await discovered.catalog.lookup([items.data[0].item_id])
             assert len(batch.data) == 1
 
-            cart = await discovered.create_cart(line_items=[{"item": {"id": sku}, "quantity": 1}])
-            await discovered.get_cart(cart.data.id)
-            await discovered.update_cart(
+            cart = await discovered.carts.create(line_items=[{"item": {"id": sku}, "quantity": 1}])
+            await discovered.carts.get(cart.data.id)
+            await discovered.carts.update(
                 cart.data.id, line_items=[{"item": {"id": sku}, "quantity": 2}]
             )
-            await discovered.cancel_cart(cart.data.id)
+            await discovered.carts.cancel(cart.data.id)
 
-            chk = await discovered.create_checkout(
+            chk = await discovered.checkouts.create(
                 line_items=[{"item": {"id": sku}, "quantity": 1}],
                 idempotency_key=f"chk-{expected_transport}",
             )
             assert chk.data.status == "ready_for_complete"
-            completed = await discovered.complete_checkout(
+            completed = await discovered.checkouts.complete(
                 chk.data.id,
                 payment=fake_payment("tok"),
                 idempotency_key=f"done-{expected_transport}",
@@ -139,18 +139,18 @@ async def test_pipeline_limits_auth_idempotency_audit_and_kill_switch() -> None:
         ) as client,
     ):
         discovered = await client.discover("shop.example")
-        c1 = await discovered.create_checkout(
+        c1 = await discovered.checkouts.create(
             line_items=[{"item": {"id": "sku-sneakers-42"}, "quantity": 1}],
             idempotency_key="idem-1",
         )
-        c2 = await discovered.create_checkout(
+        c2 = await discovered.checkouts.create(
             line_items=[{"item": {"id": "sku-sneakers-42"}, "quantity": 1}],
             idempotency_key="idem-1",
         )
         assert c1.data.id == c2.data.id
 
         with pytest.raises(UCPError) as exc_info:
-            await discovered.create_checkout(
+            await discovered.checkouts.create(
                 line_items=[{"item": {"id": "sku-sneakers-42"}, "quantity": 2}],
                 idempotency_key="idem-1",
             )
@@ -158,11 +158,11 @@ async def test_pipeline_limits_auth_idempotency_audit_and_kill_switch() -> None:
 
         shop.complete_checkout_enabled = False
         with pytest.raises(UCPError) as exc_info:
-            await discovered.complete_checkout(
+            await discovered.checkouts.complete(
                 c1.data.id, payment=fake_payment("t"), idempotency_key="k2"
             )
         assert exc_info.value.code == 503
-        assert len((await discovered.search_catalog("sneakers")).data) == 1
+        assert len((await discovered.catalog.search("sneakers")).data) == 1
 
     assert len(audit.entries) >= 4
 
