@@ -13,8 +13,7 @@ import httpx2
 
 from ucp.core.errors import SEVERITIES, Severity, UCPError
 from ucp.core.ids import new_idempotency_key, new_trace_id
-from ucp.jose import Signer, json_strict
-from ucp.protocol.signatures import sign_request
+from ucp.core.wire import json_strict
 
 RETRYABLE_STATUSES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 
@@ -109,6 +108,15 @@ def _error_details(data: Any) -> dict[str, Any]:
     }
 
 
+def agent_header(profile_url: str) -> str:
+    """The `UCP-Agent` header: a structured-field dictionary naming the agent's profile URL, as an
+    RFC 8941 string (backslashes and quotes escaped; other characters must be printable ASCII)."""
+    if not profile_url.isascii() or not profile_url.isprintable():
+        raise UCPError("Agent profile URL must be printable ASCII")
+    escaped = profile_url.replace("\\", "\\\\").replace('"', '\\"')
+    return f'profile="{escaped}"'
+
+
 class UCPTransport(Protocol):
     """Low-level transport binding for invoking UCP operations."""
 
@@ -131,23 +139,17 @@ class _HTTPTransport:
         max_retries: int = 2,
         backoff_base: float = 0.25,
         sleep: Sleep = asyncio.sleep,
-        signer: Signer | None = None,
     ) -> None:
         self._http = http
         self._max_retries = max_retries
         self._backoff_base = backoff_base
         self._sleep = sleep
-        self._signer = signer
 
     async def _send(
         self, method: str, url: str, headers: dict[str, str], body: bytes | None
     ) -> httpx2.Response:
         async def attempt() -> httpx2.Response:
             attempt_headers = {**headers, "Request-Id": new_trace_id()}
-            if self._signer is not None:
-                attempt_headers |= await sign_request(
-                    method=method, url=url, headers=attempt_headers, body=body, signer=self._signer
-                )
             from ucp.client.profile_fetcher import check_transport, read_limited
 
             check_transport(self._http, url)

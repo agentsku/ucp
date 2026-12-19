@@ -10,7 +10,7 @@ from ucp_sdk import models as ucp_models
 
 from ucp.core.money import Money, normalize_currency
 from ucp.core.types import UCPMessage, UCPPolicy
-from ucp.jose import json_compact
+from ucp.core.wire import json_compact
 from ucp.protocol.models import (
     Barcode,
     Cart,
@@ -203,6 +203,8 @@ def parse_messages(raw: Any) -> tuple[UCPMessage, ...]:
         try:
             m = _MESSAGE.validate_python(item)
         except ValidationError:
+            if (loose := _loose_message(item)) is not None:
+                out.append(loose)
             continue
         out.append(
             UCPMessage(
@@ -214,6 +216,15 @@ def parse_messages(raw: Any) -> tuple[UCPMessage, ...]:
             )
         )
     return tuple(out)
+
+
+def _loose_message(item: dict[str, Any]) -> UCPMessage | None:
+    """A message the official model rejects but whose meaning is clear: stores such as Shopify
+    send `{"code": "not_found", "content": ...}` without a `type`. Kept as info."""
+    code, content = item.get("code"), item.get("content")
+    if not isinstance(code, str) or not isinstance(content, str) or not content.strip():
+        return None
+    return UCPMessage(severity="info", code=code, message=content.strip())
 
 
 def parse_policies(raw: Any) -> tuple[UCPPolicy, ...]:
@@ -266,15 +277,97 @@ def _brand(raw: dict[str, Any]) -> str:
     return ""
 
 
-def _map_ucp_variant(v: Any, *, default_currency: str, parent_handle: str) -> Variant | None:
+def _wire_money(raw: Any) -> dict[str, Any] | None:
+    """`raw` when it is a wire price: a non-negative integer amount (booleans are not amounts)
+    and a currency `normalize_currency` accepts."""
+    if not isinstance(raw, dict):
+        return None
+    amount, currency = raw.get("amount"), raw.get("currency")
+    if type(amount) is not int or amount < 0 or not isinstance(currency, str):
+        return None
+    try:
+        normalize_currency(currency)
+    except ValueError:
+        return None
+    return raw
+
+
+def _fill(entry: dict[str, Any], **defaults: Any) -> None:
+    """Set each default where `entry` lacks the field or has it null (stores send both)."""
+    for key, value in defaults.items():
+        if entry.get(key) is None:
+            entry[key] = value
+
+
+def _normalize_variant(raw: Any) -> dict[str, Any] | None:
+    """A variant in the shape the official model validates, or None when it has no id or price.
+
+    Stores send sparse variants (Shopify omits titles and descriptions), so missing text fields
+    are filled. A list price that isn't a valid price in the variant's currency is dropped rather
+    than discarding the variant, and an `availability` that isn't an object is removed, which
+    `_map_ucp_variant` reads as not in stock.
+    """
+    if not isinstance(raw, dict) or not raw.get("id"):
+        return None
+    price = _wire_money(raw.get("price"))
+    if price is None:
+        return None
+    entry: dict[str, Any] = {**raw}
+    _fill(entry, title="", description={})
+    list_price = _wire_money(entry.get("list_price"))
+    if list_price is None or list_price["currency"] != price["currency"]:
+        entry.pop("list_price", None)
+    if not isinstance(entry.get("availability"), dict):
+        entry.pop("availability", None)
+    return entry
+
+
+def _normalize_product(raw: dict[str, Any]) -> dict[str, Any] | None:
+    """A product in the shape the official model validates, or None without a usable variant.
+
+    Missing ids, titles and descriptions are filled (the id from the handle), unusable variants
+    are skipped, and a missing or invalid `price_range` is computed from the variants' prices.
+    """
+    raw_variants = raw.get("variants")
+    if not isinstance(raw_variants, list):
+        return None
+    variants = [v for v in map(_normalize_variant, raw_variants) if v is not None]
+    if not variants:
+        return None
+    product: dict[str, Any] = {**raw, "variants": variants}
+    _fill(product, id=raw.get("handle") or "", title="", description={})
+    price_range = product.get("price_range")
+    if not (
+        isinstance(price_range, dict)
+        and _wire_money(price_range.get("min"))
+        and _wire_money(price_range.get("max"))
+    ):
+        prices = [v["price"] for v in variants]
+        product["price_range"] = {
+            "min": min(prices, key=lambda p: p["amount"]),
+            "max": max(prices, key=lambda p: p["amount"]),
+        }
+    return product
+
+
+def _requirements(raw: dict[str, Any]) -> tuple[bool, bool]:
+    """Whether a variant ships, and whether it is sold only by subscription (a selling plan)."""
+    requires = raw.get("requires")
+    if not isinstance(requires, dict):
+        return True, False
+    return requires.get("shipping") is not False, requires.get("selling_plan") is True
+
+
+def _map_ucp_variant(
+    v: Any, raw: dict[str, Any], *, default_currency: str, parent_handle: str
+) -> Variant | None:
     price = parse_wire_money(v.price, default_currency)
     if not v.id or price is None:
         return None
     title = _plain_text(v.title)
     avail = v.availability
-    in_stock = avail.available is True if avail is not None else True
     status = avail.status if avail is not None and isinstance(avail.status, str) else None
-    inputs = _input_ids(getattr(v, "inputs", None))
+    requires_shipping, requires_selling_plan = _requirements(raw)
     return Variant(
         sku_id=v.id,
         title=title,
@@ -282,30 +375,37 @@ def _map_ucp_variant(v: Any, *, default_currency: str, parent_handle: str) -> Va
         options=_map_options(v.options, title),
         price=price,
         compare_at=parse_wire_money(v.list_price, price.currency),
-        in_stock=in_stock,
+        in_stock=avail is not None and avail.available is True,
         availability=status or None,
-        input_ids=inputs,
+        requires_shipping=requires_shipping,
+        requires_selling_plan=requires_selling_plan,
+        input_ids=_input_ids(getattr(v, "inputs", None)),
         image_url=_first_image(v.media),
         barcodes=tuple(Barcode(type=b.type, value=b.value) for b in v.barcodes or ()),
     )
 
 
 def parse_catalog_item(raw: dict[str, Any], *, merchant_host: str) -> CatalogItem | None:
-    """Map a UCP 2026-08-25 catalog product object to a normalized `CatalogItem`.
+    """Map a UCP 2026-08-25 catalog product object to a normalized `CatalogItem`, or None when it
+    has no variant that can be priced.
 
-    Validation runs in strict JSON mode: wire dates and URLs are accepted, coerced minor-unit
-    amounts are not.
+    Stores' sparse products are completed first (see `_normalize_product`); validation then runs
+    in strict JSON mode: wire dates and URLs are accepted, coerced minor-unit amounts are not. A
+    variant is in stock only when the store says so: `availability.available` must be true.
     """
+    product = _normalize_product(raw)
+    if product is None:
+        return None
     try:
-        p = _PRODUCT.validate_json(json_compact(raw), strict=True)
+        p = _PRODUCT.validate_json(json_compact(product), strict=True)
     except ValidationError:
         return None
     currency = normalize_currency(str(raw.get("currency") or "USD"))
     handle = (p.handle or "").strip()
     variants = tuple(
         v
-        for raw_v in p.variants
-        if (v := _map_ucp_variant(raw_v, default_currency=currency, parent_handle=handle))
+        for raw_v, wire_v in zip(p.variants, product["variants"], strict=True)
+        if (v := _map_ucp_variant(raw_v, wire_v, default_currency=currency, parent_handle=handle))
         is not None
     )
     return CatalogItem(
@@ -315,6 +415,7 @@ def parse_catalog_item(raw: dict[str, Any], *, merchant_host: str) -> CatalogIte
         title=_plain_text(p.title),
         brand=_brand(raw),
         description=_plain_text(p.description),
+        gift_card=raw.get("gift_card") is True,
         url=str(p.url) if p.url else None,
         image_url=_first_image(p.media),
         image_urls=_images(p.media),

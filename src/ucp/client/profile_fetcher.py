@@ -17,7 +17,7 @@ from moka_py import Moka
 from ucp.client.resilience import CircuitBreaker
 from ucp.core.clock import Clock, SystemClock
 from ucp.core.errors import UCPError
-from ucp.jose import json_strict
+from ucp.core.wire import json_strict
 from ucp.protocol.policy import clean_url, is_forbidden_ip
 
 type HostResolver = Callable[[str, int], list[str]]

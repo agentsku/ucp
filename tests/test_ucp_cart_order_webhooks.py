@@ -1,21 +1,12 @@
 import json
-from typing import Any
 
 import httpx2
-import pytest
 
 from ucp.client import UCPClient
-from ucp.jose import LocalSigner
 from ucp.protocol import (
     AgentProfile,
     AllowlistHostPolicy,
-    SignatureError,
-    UCPError,
-    parse_merchant_profile,
-    sign_order_webhook,
-    verify_order_webhook,
 )
-from ucp.protocol.signatures import sign_request
 
 WEBHOOK_URL = "https://agent.example/webhooks/ucp"
 
@@ -150,134 +141,3 @@ async def test_cart_and_order_lifecycle_over_rest() -> None:
         ("POST", "/ucp/carts/cart-1/cancel", {}),
         ("GET", "/ucp/orders/ord-1", None),
     ]
-
-
-async def test_order_webhook_rfc9421_signing_and_verification() -> None:
-    """Checks, in order:
-
-    - Tampering with Webhook-Timestamp breaks the signature.
-    - Signature omitting webhook-timestamp fails coverage check.
-    - Envelope form and Webhook-Id fallback for event_id.
-    """
-    merchant_key = LocalSigner.generate(kid="merchant-wh-1")
-    rogue_key = LocalSigner.generate(kid="merchant-wh-1")
-    policy = AllowlistHostPolicy(["shop.example"])
-    profile = parse_merchant_profile(
-        _profile_with_cart_order(transport="mcp", key=merchant_key.public_jwk()),
-        merchant_host="shop.example",
-        policy=policy,
-    )
-    keys = profile.signing_keys
-    assert len(keys) == 1
-
-    body = json.dumps(
-        {**_spec_order(), "event_id": "evt-1", "created_time": "2026-12-12T12:00:00Z"}
-    ).encode()
-    headers = await sign_order_webhook(
-        url=WEBHOOK_URL, body=body, signer=merchant_key, webhook_id="wh-1", timestamp=1_800_000_000
-    )
-    assert headers["Signature-Input"].startswith('sig1=("@method" "@authority" "@path"')
-    assert headers["Content-Digest"].startswith("sha-256=:")
-
-    def verify(h: dict, b: bytes = body, **kw: Any):
-        return verify_order_webhook(
-            url=WEBHOOK_URL,
-            headers=h,
-            body=b,
-            signing_keys=keys,
-            merchant_host="shop.example",
-            now=1_800_000_010,
-            **kw,
-        )
-
-    event = verify(headers)
-    assert event.event_id == "evt-1"
-    assert event.issued_at == "2026-12-12T12:00:00Z"
-    assert event.order.id == "ord-1"
-    assert event.order.fulfillment_events[0].carrier == "UPS"
-
-    with pytest.raises(SignatureError) as exc_info:
-        verify({**headers, "Webhook-Timestamp": "1800000005"})
-    assert exc_info.value.reason == "signature_invalid"
-
-    partial_headers = {
-        "Content-Type": "application/json",
-        "Webhook-Id": "wh-1",
-        "Webhook-Timestamp": "1800000000",
-    }
-    partial_headers |= await sign_request(
-        method="POST",
-        url=WEBHOOK_URL,
-        headers=partial_headers,
-        body=body,
-        signer=merchant_key,
-        created=1800000000,
-        components=("@method", "@authority", "@path", "content-digest", "content-type"),
-    )
-    with pytest.raises(SignatureError) as exc_info:
-        verify(partial_headers)
-    assert exc_info.value.reason == "coverage_insufficient"
-
-    env_body = json.dumps({"order": {**_spec_order(), "id": "ord-2"}}).encode()
-    env_headers = await sign_order_webhook(
-        url=WEBHOOK_URL,
-        body=env_body,
-        signer=merchant_key,
-        webhook_id="wh-2",
-        timestamp=1_800_000_000,
-        agent_profile_url="https://shop.example/.well-known/ucp",
-    )
-    env_event = verify(env_headers, env_body)
-    assert env_event.event_id == "wh-2"
-    assert env_event.order.id == "ord-2"
-    assert env_event.issued_at is not None and env_event.issued_at.startswith("2027-01-15")
-
-    with pytest.raises(UCPError, match="Webhook-Id"):
-        verify({k: v for k, v in headers.items() if k != "Webhook-Id"})
-    with pytest.raises(UCPError, match="outside the allowed window"):
-        verify(headers, max_skew_seconds=5)
-    assert verify(headers, max_skew_seconds=None).event_id == "evt-1"
-
-    with pytest.raises(SignatureError) as exc_info:
-        verify(headers, body + b" ")
-    assert exc_info.value.reason == "digest_mismatch"
-
-    tampered = {**headers, "Content-Digest": "sha-256=:AAAA:", "Signature": headers["Signature"]}
-    with pytest.raises(SignatureError, match="Content-Digest"):
-        verify(tampered)
-
-    with pytest.raises(SignatureError) as exc_info:
-        verify_order_webhook(
-            url=WEBHOOK_URL, headers=headers, body=body, signing_keys=[], merchant_host="shop.example",
-            now=1_800_000_010,
-        )  # fmt: skip
-    assert exc_info.value.reason == "key_not_found"
-
-    rogue = await sign_order_webhook(
-        url=WEBHOOK_URL, body=body, signer=rogue_key, webhook_id="wh-1", timestamp=1_800_000_000
-    )
-    with pytest.raises(SignatureError) as exc_info:
-        verify(rogue)
-    assert exc_info.value.reason == "signature_invalid"
-
-    with pytest.raises(SignatureError) as exc_info:
-        verify_order_webhook(
-            url="https://other.example/webhooks/ucp", headers=headers, body=body,
-            signing_keys=keys, merchant_host="shop.example", now=1_800_000_010,
-        )  # fmt: skip
-    assert exc_info.value.reason == "signature_invalid"
-
-    for bad_body, match in (
-        (b"not-json", "not valid JSON"),
-        (b"[1]", "JSON order object"),
-        (b"{}", "missing 'id'"),
-    ):
-        bad_headers = await sign_order_webhook(
-            url=WEBHOOK_URL,
-            body=bad_body,
-            signer=merchant_key,
-            webhook_id="x",
-            timestamp=1_800_000_000,
-        )
-        with pytest.raises(UCPError, match=match):
-            verify(bad_headers, bad_body)

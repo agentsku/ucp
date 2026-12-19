@@ -1,15 +1,13 @@
-"""UCP REST transport: client `RESTTransport` and server `create_app(shop)` ASGI binding."""
+"""UCP REST (HTTPS JSON) client transport binding."""
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from ucp.core.errors import UCPError
 from ucp.core.paths import safe_path_segment
-from ucp.jose import json_compact
+from ucp.core.wire import json_compact
 from ucp.protocol.operations import ROUTES
-from ucp.protocol.signatures import agent_header
 from ucp.transports._http_common import (
     _error_details,
     _HTTPTransport,
@@ -17,12 +15,8 @@ from ucp.transports._http_common import (
     _response_json,
     _ucp_error_reason,
     _ucp_error_severity,
+    agent_header,
 )
-
-if TYPE_CHECKING:
-    from ucp.server.pipeline import RequestPipeline
-    from ucp.server.shop import Shop
-    from ucp.transports._asgi import ASGIApp
 
 
 class RESTTransport(_HTTPTransport):
@@ -77,25 +71,3 @@ class RESTTransport(_HTTPTransport):
         if data is None:
             raise UCPError(f"REST endpoint returned non-JSON response for {operation!r}")
         return data if isinstance(data, dict) else {"items": data}
-
-
-def create_app(
-    shop: Shop,
-    *,
-    pipeline: RequestPipeline | None = None,
-    prefix: str = "/ucp",
-    mcp_path: str | None = None,
-    public_base_url: str = "https://shop.example",
-    trusted_proxies: Iterable[str] = (),
-) -> ASGIApp:
-    """Create a zero-dependency ASGI app for REST, optional MCP, and discovery."""
-    from ucp.server.pipeline import RequestPipeline
-    from ucp.transports._asgi import create_ucp_asgi_app
-
-    return create_ucp_asgi_app(
-        pipeline or RequestPipeline(shop),
-        public_base_url=public_base_url,
-        rest_prefix=prefix,
-        mcp_path=mcp_path,
-        trusted_proxies=trusted_proxies,
-    )

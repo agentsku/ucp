@@ -1,20 +1,20 @@
 """The agent-side UCP client: `UCPClient` discovers merchants, `MerchantSession` talks to one.
 
-    async with UCPClient(agent_profile_url=..., signer=agent_signer) as client:
+    async with UCPClient(agent_profile_url=...) as client:
         shop = await client.connect("shop.example")
         checkout = (await shop.checkouts.create(line_items=[...])).data
         done = await shop.checkouts.pay(checkout, payment=...)
 
 `connect()` validates the merchant host, fetches `/.well-known/ucp` through the SSRF-guarded
 fetcher, and negotiates the protocol version, transport and capabilities once; the session then
-calls that binding directly, RFC 9421-signing every request with `signer`.
+calls that binding directly.
 """
 
 from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 import httpx2
@@ -30,12 +30,10 @@ from ucp.client.capabilities import (
     document,
     payment_idempotency_key,
 )
-from ucp.client.extensions import ClientExtension
 from ucp.client.profile_fetcher import SafeProfileFetcher, make_guarded_client
 from ucp.client.resilience import CircuitBreaker
 from ucp.core.errors import UCPError
 from ucp.core.types import Page, UCPResponse
-from ucp.jose import Signer
 from ucp.protocol.discovery import (
     DEFAULT_AGENT_CAPABILITIES,
     AgentProfile,
@@ -61,7 +59,6 @@ class UCPClient:
         self,
         *,
         agent_profile_url: str,
-        signer: Signer | None = None,
         policy: HostPolicy | None = None,
         allowed_hosts: Iterable[str] | None = None,
         agent: AgentProfile | None = None,
@@ -71,11 +68,8 @@ class UCPClient:
         http: httpx2.AsyncClient | None = None,
         transports: Mapping[str, UCPTransport] | None = None,
         circuit_breaker: CircuitBreaker | None = None,
-        extensions: Sequence[ClientExtension] = (),
     ) -> None:
-        """`signer` RFC 9421-signs every request with the key published in the agent profile.
-
-        Without `policy`, `allowed_hosts` restricts merchants to an allowlist; otherwise any
+        """Without `policy`, `allowed_hosts` restricts merchants to an allowlist; otherwise any
         public HTTPS host passes `SafeHTTPSHostPolicy`.
         """
         self._policy: HostPolicy = policy or (
@@ -83,11 +77,8 @@ class UCPClient:
             if allowed_hosts is not None
             else SafeHTTPSHostPolicy()
         )
-        self.extensions: tuple[ClientExtension, ...] = tuple(extensions)
         self.agent = agent or AgentProfile(
-            profile_url=agent_profile_url,
-            supported_capabilities=DEFAULT_AGENT_CAPABILITIES
-            | {ext.name for ext in self.extensions},
+            profile_url=agent_profile_url, supported_capabilities=DEFAULT_AGENT_CAPABILITIES
         )
         self._breaker = circuit_breaker
         self._timeout = timeout
@@ -97,8 +88,8 @@ class UCPClient:
             dict(transports)
             if transports is not None
             else {
-                "mcp": MCPTransport(self._http, signer=signer),
-                "rest": RESTTransport(self._http, signer=signer),
+                "mcp": MCPTransport(self._http),
+                "rest": RESTTransport(self._http),
             }
         )
         self._fetcher = SafeProfileFetcher(
@@ -192,7 +183,7 @@ class MerchantSession:
 
     Each capability has its own client: `catalog`, `carts`, `checkouts` (with `pay()`),
     `orders`, `locations` and `business` (Ask). They all run through `run`, which invokes an
-    operation on the negotiated binding and verifies the response with every client extension.
+    operation on the negotiated binding and parses the reply.
     """
 
     def __init__(
@@ -205,7 +196,7 @@ class MerchantSession:
         self.negotiated = negotiated
         self.catalog = CatalogClient(self)
         self.carts = CartClient(self)
-        self.checkouts = CheckoutClient(self, client.extensions)
+        self.checkouts = CheckoutClient(self)
         self.orders = OrderClient(self)
         self.locations = LocationClient(self)
         self.business = BusinessClient(self)
@@ -225,7 +216,7 @@ class MerchantSession:
         return self.negotiated.supports(capability)
 
     async def refresh(self) -> MerchantSession:
-        """Re-fetch the merchant profile (e.g. after key rotation) and re-negotiate."""
+        """Re-fetch the merchant profile and re-negotiate."""
         self.profile = await self._client.profile(self.host, force_refresh=True)
         self.negotiated = negotiate_session(self._client.agent, self.profile)
         return self
@@ -239,24 +230,12 @@ class MerchantSession:
         idempotency_key: str | None = None,
         require_capability: str | None = None,
     ) -> UCPResponse[T]:
-        """Invoke `operation`, verify the response with every extension, and parse it.
-
-        If an extension reports `key_not_found`, the merchant profile is refreshed once (key
-        rotation, BUG-07) and verification is retried.
-        """
+        """Invoke `operation` and parse the reply, with its messages, page and policies."""
         if require_capability is not None and not self.supports(require_capability):
             raise UCPError(f"{self.host} did not negotiate {require_capability}")
         raw = await self._client._invoke(
             self.negotiated, operation, payload, idempotency_key=idempotency_key
         )
-        for ext in self._client.extensions:
-            try:
-                ext.verify_response(operation, raw, self.profile.signing_keys)
-            except UCPError as exc:
-                if exc.reason != "key_not_found":
-                    raise
-                await self.refresh()
-                ext.verify_response(operation, raw, self.profile.signing_keys)
         return UCPResponse(
             data=parse(self.host, raw),
             version=self.version,
@@ -268,7 +247,7 @@ class MerchantSession:
     async def call_tool(
         self, operation: str, payload: dict[str, Any], *, idempotency_key: str | None = None
     ) -> dict[str, Any]:
-        """Invoke a raw UCP operation and return the merchant's JSON (extensions still verify)."""
+        """Invoke a raw UCP operation and return the merchant's JSON."""
         response = await self.run(operation, payload, document, idempotency_key=idempotency_key)
         return response.data
 

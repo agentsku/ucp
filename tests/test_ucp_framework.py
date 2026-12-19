@@ -6,7 +6,6 @@ import pytest
 from ucp.client import UCPClient
 from ucp.core import Page, UCPPolicy
 from ucp.protocol import AgentProfile, AllowlistHostPolicy, UCPError
-from ucp.testing import fake_payment
 from ucp.transports import MCPTransport, RESTTransport
 
 DISCOUNT = "dev.ucp.shopping.discount"
@@ -102,118 +101,6 @@ def _merchant_profile_json(*, transport: str = "mcp", with_extension: bool = Tru
             "capabilities": caps,
         }
     }
-
-
-async def test_negotiate_search_lookup_and_checkout_over_mcp() -> None:
-    """Agent did not declare it."""
-    calls: list[str] = []
-    arguments: dict[str, list[dict]] = {}
-
-    def handler(request: httpx2.Request) -> httpx2.Response:
-        if request.url.path == "/.well-known/ucp":
-            return httpx2.Response(200, json=_merchant_profile_json(transport="mcp"))
-        body = json.loads(request.content)
-        if body["method"] != "tools/call":
-            return _mcp_control_response(body)
-        op = body["params"]["name"]
-        calls.append(op)
-        arguments.setdefault(op, []).append(body["params"]["arguments"])
-        assert request.headers["Request-Id"]
-        if op == "search_catalog":
-            payload = {
-                "products": [_spec_product()],
-                "messages": [{"type": "info", "content": "Live inventory"}],
-            }
-        elif op == "get_product":
-            payload = {"product": _spec_product()}
-        elif op == "create_checkout":
-            payload = _spec_checkout("incomplete")
-        elif op == "get_checkout":
-            payload = _spec_checkout("ready_for_complete")
-        elif op == "cancel_checkout":
-            payload = _spec_checkout("canceled")
-        else:
-            payload = _spec_checkout("completed")
-        return httpx2.Response(
-            200,
-            json={
-                "jsonrpc": "2.0",
-                "id": body["id"],
-                "result": {
-                    "resultType": "complete",
-                    "content": [{"type": "text", "text": json.dumps(payload)}],
-                },
-            },
-        )
-
-    policy = AllowlistHostPolicy(["shop.example"])
-    agent = AgentProfile(profile_url="https://agent.example/.well-known/ucp")
-    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http:
-        client = UCPClient(
-            agent_profile_url=agent.profile_url, policy=policy, agent=agent, http=http
-        )
-        session = (await client.connect("shop.example")).negotiated
-        assert session.supports(DISCOUNT) is False
-        assert session.supports("dev.ucp.shopping.checkout") is True
-        await client.profile("shop.example")
-        await client.profile("shop.example", force_refresh=True)
-
-        res = await (await client.connect("shop.example")).catalog.search("runner")
-        assert len(res.data) == 1
-        assert res.data[0].variants[0].price.amount_minor == 7950
-        assert res.messages[0].message == "Live inventory"
-
-        looked_up = await (await client.connect("shop.example")).catalog.product("item-1")
-        assert looked_up.data is not None
-        assert looked_up.data.item_id == "item-1"
-
-        created = await (await client.connect("shop.example")).checkouts.create(
-            line_items=[{"sku_id": "sku-42", "quantity": 1}],
-            buyer={"email": "a@example.com"},
-        )
-        assert created.data.id == "chk-1"
-        await (await client.connect("shop.example")).checkouts.create(
-            line_items=[{"sku_id": "sku-42", "quantity": 1}]
-        )
-
-        fetched = await (await client.connect("shop.example")).checkouts.get("chk-1")
-        assert fetched.data.status == "ready_for_complete"
-
-        completed = await (await client.connect("shop.example")).checkouts.complete(
-            "chk-1",
-            payment=fake_payment("tok"),
-            extension_fields={"discounts": {"codes": ["WELCOME"]}},
-        )
-        assert completed.data.status == "completed"
-        await (await client.connect("shop.example")).checkouts.complete(
-            "chk-1", payment=fake_payment("tok")
-        )
-
-        canceled = await (await client.connect("shop.example")).checkouts.cancel("chk-1")
-        assert canceled.data.status == "canceled"
-
-    search_args = arguments["search_catalog"][0]
-    assert search_args["catalog"] == {"query": "runner", "pagination": {"limit": 20}}
-    assert search_args["meta"]["ucp-agent"] == {"profile": "https://agent.example/.well-known/ucp"}
-    assert arguments["get_product"][0]["catalog"] == {"id": "item-1"}
-    assert arguments["create_checkout"][0]["checkout"]["buyer"] == {"email": "a@example.com"}
-    complete_args = arguments["complete_checkout"][0]
-    assert complete_args["id"] == "chk-1"
-    assert complete_args["checkout"] == {
-        "payment": fake_payment("tok"),
-        "discounts": {"codes": ["WELCOME"]},
-    }
-    assert complete_args["meta"]["idempotency-key"]
-    assert calls == [
-        "search_catalog",
-        "get_product",
-        "create_checkout",
-        "create_checkout",
-        "get_checkout",
-        "complete_checkout",
-        "complete_checkout",
-        "cancel_checkout",
-    ]
 
 
 async def test_discover_profile_ttl_expires_and_refetches() -> None:

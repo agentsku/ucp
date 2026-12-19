@@ -17,8 +17,7 @@ from ucp.protocol.models import Cart, CatalogItem, Checkout, Order
 from ucp.protocol.versions import parse_cart, parse_catalog_item, parse_checkout, parse_order
 
 if TYPE_CHECKING:
-    from ucp.client.extensions import ClientExtension, PaymentExtension, PaymentPlan
-    from ucp.client.ucp_client import MerchantSession
+    pass
 
 type Parse[T] = Callable[[str, dict[str, Any]], T]
 """Turns a merchant's raw response into a typed result: (merchant host, raw JSON) -> T."""
@@ -171,14 +170,11 @@ class CartClient:
 
 
 class CheckoutClient:
-    """Checkout sessions, and `pay()`, which completes one through a negotiated payment
-    extension when one governs it."""
+    """Checkout sessions, and `pay()`, which completes one safely."""
 
-    def __init__(self, session: MerchantSession, extensions: Sequence[ClientExtension]) -> None:
-        """Run checkout operations through `session`; `extensions` may build payments."""
-        self._session = session
-        self._run = session.run
-        self._extensions = tuple(extensions)
+    def __init__(self, runner: OperationRunner) -> None:
+        """Run checkout operations through `runner`."""
+        self._run = runner.run
 
     async def create(
         self,
@@ -263,56 +259,23 @@ class CheckoutClient:
         self,
         checkout: Checkout | str,
         *,
-        payment: dict[str, Any] | None = None,
+        payment: dict[str, Any],
         idempotency_key: str | None = None,
-        **options: Any,
     ) -> UCPResponse[Checkout]:
-        """Complete a checkout in one call.
+        """Complete a checkout with `payment` in one call.
 
-        Refreshes the checkout, requires `ready_for_complete`, and lets the negotiated
-        `PaymentExtension` that governs it build the payment and its extension fields from
-        `options`. Otherwise `payment` is sent as given. The completion uses a deterministic
-        idempotency key, so retrying the same offer cannot charge twice.
+        Re-reads the checkout and requires `ready_for_complete`, then completes the version it
+        read with a deterministic idempotency key, so retrying the same offer after a timeout is
+        deduplicated by the store instead of charging twice.
         """
         current = (await self.get(checkout if isinstance(checkout, str) else checkout.id)).data
         _require_ready(current)
-        ext, plan = await self._payment_plan(current, options)
-        if plan is None and (payment is None or options):
-            raise UCPError(
-                "pay() needs `payment` (or options a negotiated payment extension accepts)"
-            )
-        try:
-            result = await self.complete(
-                current.id,
-                payment=plan.payment if plan else payment or {},
-                version=current.version,
-                extension_fields=plan.extension_fields if plan else None,
-                idempotency_key=idempotency_key or payment_idempotency_key(current),
-                require_capability=ext.name if ext else None,
-            )
-        except UCPError as exc:
-            if ext and plan:
-                await ext.payment_settled(plan, result=None, error=exc)
-            raise
-        if ext and plan:
-            await ext.payment_settled(plan, result=result.data, error=None)
-        return result
-
-    async def _payment_plan(
-        self, checkout: Checkout, options: dict[str, Any]
-    ) -> tuple[PaymentExtension | None, PaymentPlan | None]:
-        """The one negotiated payment extension that claims `checkout`, and its plan."""
-        from ucp.client.extensions import PaymentExtension
-
-        plans = []
-        for ext in self._extensions:
-            if isinstance(ext, PaymentExtension) and self._session.supports(ext.name):
-                plan = await ext.prepare_payment(self._session, checkout, options)
-                if plan is not None:
-                    plans.append((ext, plan))
-        if len(plans) > 1:
-            raise UCPError("More than one payment extension claimed the checkout")
-        return plans[0] if plans else (None, None)
+        return await self.complete(
+            current.id,
+            payment=payment,
+            version=current.version,
+            idempotency_key=idempotency_key or payment_idempotency_key(current),
+        )
 
 
 def _require_ready(checkout: Checkout) -> None:

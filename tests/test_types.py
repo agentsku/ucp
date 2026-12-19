@@ -3,13 +3,12 @@ from ucp.core import UNSET, UCPMessage, UCPResponse, freeze_mapping
 
 
 def test_top_level_lazy_exports() -> None:
-    """Checks, in order:
-
-    - Folded into UCPClient.
-    - AP2 ships as the separate `ap2` extension package.
-    """
+    """The client is the library: no server, extension or signing API is exported."""
     assert ucp.UNSET is UNSET
-    assert hasattr(ucp.client, "MerchantSession") and hasattr(ucp.client, "PaymentExtension")
+    assert hasattr(ucp.client, "MerchantSession")
+    assert not hasattr(ucp.client, "PaymentExtension")
+    assert not hasattr(ucp, "server") and not hasattr(ucp, "MerchantApp")
+    assert hasattr(ucp.testing, "StubStore")
     assert not hasattr(ucp.client, "CommerceClient")
     assert hasattr(ucp.client, "UCPClient")
     assert hasattr(ucp.protocol, "negotiate_session")

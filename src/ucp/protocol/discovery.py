@@ -8,8 +8,6 @@ from typing import Any, Literal, cast, get_args
 from urllib.parse import urlsplit
 
 from ucp.core.errors import UCPError
-from ucp.core.types import freeze_mapping
-from ucp.jose import JOSEError, parse_jwk_set
 from ucp.protocol.models import PaymentHandler
 from ucp.protocol.policy import HostPolicy
 from ucp.protocol.versions import DEFAULT_UCP_VERSION, SHOPPING_SERVICE
@@ -17,8 +15,6 @@ from ucp.protocol.versions import DEFAULT_UCP_VERSION, SHOPPING_SERVICE
 type TransportKind = Literal["mcp", "rest", "a2a", "embedded"]
 _TRANSPORTS: frozenset[str] = frozenset(get_args(TransportKind.__value__))
 UCP_AUTHORITY = "dev.ucp"
-LEGACY_KEYS_VERSION = "2026-04-08"
-"""Last UCP version whose profiles published keys as `signing_keys` (PROTO-11)."""
 
 
 def namespace_authority_ok(name: str, schema_url: str) -> bool:
@@ -37,36 +33,6 @@ def namespace_authority_ok(name: str, schema_url: str) -> bool:
         return False
     prefix = ".".join(reversed(host.split(".")))
     return name == prefix or name.startswith(prefix + ".")
-
-
-_FLAT_SCHEMAS: dict[str, tuple[str, str]] = {
-    "dev.ucp.common.location.search": ("common/location/search", "common/location_search.json"),
-    "dev.ucp.common.location.lookup": ("common/location/lookup", "common/location_lookup.json"),
-}
-
-
-def canonical_entity_urls(name: str, version: str) -> dict[str, str]:
-    """`spec`/`schema` URLs published at ucp.dev for a `dev.ucp.*` capability or extension.
-
-    `dev.ucp.shopping.checkout` -> `https://ucp.dev/{version}/schemas/shopping/checkout.json`.
-    Other namespaces must declare their own URLs on their own origin.
-
-    Location search and lookup are published as one flat schema file each
-    (`common/location_search.json`).
-    """
-    if not name.startswith(UCP_AUTHORITY + "."):
-        raise ValueError(f"{name} is not in the dev.ucp namespace; declare its schema URL")
-    if name in _FLAT_SCHEMAS:
-        return {
-            "spec": f"https://ucp.dev/{version}/specification/{_FLAT_SCHEMAS[name][0]}",
-            "schema": f"https://ucp.dev/{version}/schemas/{_FLAT_SCHEMAS[name][1]}",
-        }
-    path = "/".join(name.removeprefix(UCP_AUTHORITY + ".").split("."))
-    spec_path = path.replace("_", "-")
-    return {
-        "spec": f"https://ucp.dev/{version}/specification/{spec_path}",
-        "schema": f"https://ucp.dev/{version}/schemas/{path}.json",
-    }
 
 
 def _authoritative(name: str, entry: Mapping[str, Any]) -> bool:
@@ -104,7 +70,6 @@ class MerchantProfile:
     bindings: tuple[ServiceBinding, ...]
     capabilities: frozendict[str, tuple[CapabilityDescriptor, ...]]
     payment_handlers: tuple[PaymentHandler, ...] = ()
-    signing_keys: tuple[frozendict[str, Any], ...] = ()
 
     def binding_for(self, transport: TransportKind) -> ServiceBinding | None:
         """Return the first advertised binding for `transport`, or None."""
@@ -324,16 +289,6 @@ def parse_merchant_profile(
     if not isinstance(services, dict):
         raise UCPError(f"Malformed UCP profile for {merchant_host}: missing 'services'")
 
-    raw_keys = data.get("keys")
-    if raw_keys is None and version <= LEGACY_KEYS_VERSION:
-        raw_keys = data.get("signing_keys") or ucp.get("signing_keys")
-    try:
-        signing_keys = tuple(freeze_mapping(k) for k in parse_jwk_set(raw_keys or []))
-    except JOSEError as exc:
-        raise UCPError(
-            f"Malformed UCP profile for {merchant_host}: invalid keys", reason="profile_malformed"
-        ) from exc
-
     return MerchantProfile(
         host=merchant_host,
         version=version,
@@ -344,7 +299,6 @@ def parse_merchant_profile(
         payment_handlers=_parse_payment_handlers(
             ucp.get("payment_handlers"), default_version=version
         ),
-        signing_keys=signing_keys,
     )
 
 
@@ -388,35 +342,3 @@ def negotiate_session(
         binding=binding,
         capabilities=frozendict({k: str(v["version"]) for k, v in negotiated.items()}),
     )
-
-
-def build_ucp_profile(
-    *,
-    version: str = DEFAULT_UCP_VERSION,
-    services: Mapping[str, Any],
-    capabilities: Mapping[str, Sequence[Mapping[str, Any]]],
-    payment_handlers: Mapping[str, Any] | None = None,
-    keys: Sequence[Mapping[str, Any]] = (),
-    version_profiles: Mapping[str, str] | None = None,
-    map_order: Mapping[str, Sequence[str]] | None = None,
-) -> dict[str, Any]:
-    """Build a UCP 2026-08-25 `/.well-known/ucp` business profile (PROTO-02).
-
-    `services` and `payment_handlers` are required registries and always present.
-    `version_profiles` maps each *older* supported version to its self-contained profile URL
-    (`supported_versions`); `map_order` is the optional preferred key order of registries.
-    """
-    ucp_block: dict[str, Any] = {
-        "version": version,
-        "services": dict(services),
-        "capabilities": {k: [dict(item) for item in v] for k, v in capabilities.items()},
-        "payment_handlers": dict(payment_handlers or {}),
-    }
-    if version_profiles:
-        ucp_block["supported_versions"] = dict(version_profiles)
-    if map_order:
-        ucp_block["map_order"] = {k: list(v) for k, v in map_order.items()}
-    doc: dict[str, Any] = {"ucp": ucp_block}
-    if keys:
-        doc["keys"] = [dict(k) for k in keys]
-    return doc

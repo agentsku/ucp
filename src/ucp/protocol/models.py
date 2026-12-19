@@ -174,13 +174,3 @@ class Order(BaseModel, frozen=True):
     total: Money | None = None
     fulfillment_events: tuple[OrderFulfillmentEvent, ...] = ()
     raw: dict[str, Any] = Field(default_factory=dict)
-
-
-class OrderWebhookEvent(BaseModel, frozen=True):
-    """Verified merchant order lifecycle webhook payload."""
-
-    event_id: str
-    event_type: str
-    merchant_host: str
-    order: Order
-    issued_at: str | None = None

@@ -53,14 +53,14 @@ jobs:
 
       - name: Smoke-test the built wheel in a clean environment
         run: |
-          # Core install (4 packages): the pure layers must import without HTTP extras.
+          # Core install: the pure layers must import without the HTTP extra.
           uv venv /tmp/core
           uv pip install --python /tmp/core dist/*.whl
-          /tmp/core/bin/python -I -c "import ucp.core, ucp.jose, ucp.protocol, ucp.schemas; print('core ok')"
-          # [http] install: the I/O shell (server, client, transports).
+          /tmp/core/bin/python -I -c "import ucp.core, ucp.protocol; print('core ok')"
+          # [http] install: the client, transports and the test store.
           uv venv /tmp/smoke
           uv pip install --python /tmp/smoke "$(ls dist/*.whl)[http]"
-          /tmp/smoke/bin/python -I -c "import ucp.server, ucp.client, ucp.transports, ucp.testing; print('http ok')"
+          /tmp/smoke/bin/python -I -c "import ucp.client, ucp.transports, ucp.testing; print('http ok')"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v7

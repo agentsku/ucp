@@ -1,7 +1,7 @@
 [project]
 name = "agentsku-ucp"
-version = "0.2.0"
-description = "Python client & server runtime for the Universal Commerce Protocol (UCP 2026-08-25) — MCP & REST transports, RFC 9421 signatures, SSRF-safe discovery, and a pluggable extension registry."
+version = "0.3.0"
+description = "Python client for the Universal Commerce Protocol (UCP 2026-08-25): discovery and negotiation, MCP and REST transports, SSRF-safe profile fetching, and tolerant parsing of real store replies."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -11,24 +11,19 @@ keywords = [
     "universal-commerce-protocol",
     "agentic-commerce",
     "mcp",
-    "rfc9421",
+    "shopping-agent",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.15",
     "Topic :: Internet :: WWW/HTTP",
-    "Topic :: Security :: Cryptography",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Typing :: Typed",
 ]
 dependencies = [
-    "http-sf>=1.5,<2",
-    "joserfc>=1.8,<2",
     "pydantic>=2.14,<3",
-    "rfc8785>=0.1.4",
     "ucp-sdk>=20260825.0.0,<20260826",
 ]
 
@@ -45,7 +40,6 @@ Issues = "https://github.com/agentsku/ucp/issues"
 dev = [
     "deptry>=0.25.1",
     "hypothesis>=6.173.2",
-    "mcp>=2.3.0,<3",
     "pytest>=9.2",
     "pytest-asyncio>=1.5",
     "pytest-cov>=7.1",

@@ -14,7 +14,7 @@ from ucp.protocol import (
     parse_merchant_profile,
     parse_messages,
 )
-from ucp.protocol.policy import clean_url, is_forbidden_ip, normalize_authority
+from ucp.protocol.policy import clean_url, is_forbidden_ip
 from ucp.protocol.versions import _map_options, parse_wire_money
 
 AP2_EXTENSION = "dev.ucp.common.payment.ap2_mandate"
@@ -74,8 +74,6 @@ def test_allowlist_and_ssrf_host_policy_validation() -> None:
     assert is_forbidden_ip("2001:0000:4136:e378:8000:63bf:f8ff:fffe") is True
     assert is_forbidden_ip("93.184.216.34") is False
 
-    assert normalize_authority("https://Shop.Example:443/ucp") == "shop.example"
-    assert normalize_authority("http://localhost:8011/ucp") == "localhost:8011"
     dev_policy = SafeHTTPSHostPolicy(allow_insecure_http=True)
     assert dev_policy.validate_merchant_host("http://localhost:8011") == "localhost"
     assert clean_url("http://127.0.0.1:8011/ucp", allow_insecure_http=True).port == 8011

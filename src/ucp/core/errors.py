@@ -1,4 +1,4 @@
-"""Protocol and core SDK error types."""
+"""Client error types: `UCPError` for every UCP failure, and `CircuitOpenError`."""
 
 from __future__ import annotations
 
@@ -85,53 +85,8 @@ class UCPError(RuntimeError):
         return redact(str(self))
 
 
-class SignatureError(UCPError):
-    """RFC 9421 verification failure; `reason` holds the UCP error code."""
-
-
-class ConflictError(UCPError):
-    """HTTP 409 conflict (e.g. idempotency key reuse with different body, or CAS mismatch)."""
-
-    def __init__(self, message: str, *, reason: str = "conflict") -> None:
-        super().__init__(message, code=409, reason=reason)
-
-
-class StoreUnavailableError(UCPError):
-    """HTTP 503 fail-closed error when idempotency or state storage is unavailable."""
-
-    def __init__(
-        self, message: str = "Required storage is unavailable", *, reason: str = "store_unavailable"
-    ) -> None:
-        super().__init__(message, code=503, reason=reason)
-
-
-class PayloadTooLargeError(UCPError):
-    """HTTP 413 error when a request body exceeds configured size limits."""
-
-    def __init__(self, message: str = "Request body exceeds maximum size") -> None:
-        super().__init__(message, code=413, reason="payload_too_large")
-
-
-class RateLimitError(UCPError):
-    """HTTP 429 error when a caller exceeds rate limits."""
-
-    def __init__(self, message: str = "Rate limit exceeded") -> None:
-        super().__init__(message, code=429, reason="rate_limited")
-
-
-class AuthorizationError(UCPError):
-    """HTTP 403 error when a caller lacks access to an operation or resource."""
-
-    def __init__(self, message: str, *, reason: str = "forbidden") -> None:
-        super().__init__(message, code=403, reason=reason)
-
-
 class CircuitOpenError(UCPError):
     """HTTP 503 error raised when an outbound circuit breaker is open."""
 
     def __init__(self, message: str = "Outbound circuit breaker is open") -> None:
         super().__init__(message, code=503, reason="circuit_open")
-
-
-class IllegalTransitionError(ValueError):
-    """Raised on an illegal checkout status transition."""

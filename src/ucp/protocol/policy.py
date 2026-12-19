@@ -6,7 +6,7 @@ import ipaddress
 import re
 from collections.abc import Iterable
 from typing import Protocol
-from urllib.parse import ParseResult, urlparse, urlsplit
+from urllib.parse import ParseResult, urlparse
 
 from ucp.core.errors import UCPError
 
@@ -31,24 +31,6 @@ def is_forbidden_ip(ip_str: str) -> bool:
         if addr in _NAT64_WELL_KNOWN or addr in _NAT64_LOCAL or addr in _IPV4_COMPAT:
             return is_forbidden_ip(str(ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)))
     return not addr.is_global or addr.is_multicast
-
-
-def normalize_authority(authority_or_url: str, *, default_scheme: str = "https") -> str:
-    """Return RFC 9110 / RFC 9421 lowercase authority with default port (:80/:443) stripped."""
-    raw = authority_or_url.strip()
-    parsed = urlsplit(raw) if "://" in raw else urlsplit(f"{default_scheme}://{raw}")
-    scheme = (parsed.scheme or default_scheme).lower()
-    host = (parsed.hostname or "").lower()
-    if not host:
-        raise UCPError("Invalid URL authority", code=400)
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise UCPError("Invalid URL port", code=400) from exc
-    rendered_host = f"[{host}]" if ":" in host else host
-    if port is None or (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
-        return rendered_host
-    return f"{rendered_host}:{port}"
 
 
 def clean_url(raw: str, *, allow_insecure_http: bool = False) -> ParseResult:
@@ -96,20 +78,6 @@ def validate_https_endpoint(
     raise UCPError(
         f"UCP endpoint host {target!r} is outside boundary for merchant {merchant_host!r}"
     )
-
-
-def webhook_matches_caller(webhook_url: str, caller_profile_url: str) -> bool:
-    """SEC-08: an order webhook must be hosted by the authenticated caller itself.
-
-    The webhook host must equal the caller profile's host or be a subdomain of it, so a caller
-    cannot make the business POST signed order events to a third party.
-    """
-    try:
-        target = (urlsplit(webhook_url).hostname or "").rstrip(".").lower()
-        caller = (urlsplit(caller_profile_url).hostname or "").rstrip(".").lower()
-    except ValueError:
-        return False
-    return bool(target and caller) and (target == caller or target.endswith("." + caller))
 
 
 class HostPolicy(Protocol):

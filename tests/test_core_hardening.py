@@ -7,9 +7,7 @@ import pytest
 
 from ucp.core import UCPError, redact, safe_path_segment
 from ucp.core.errors import MAX_PUBLIC_MESSAGE
-from ucp.testing import create_fake_shop
 from ucp.transports import rest
-from ucp.transports._asgi import ucp_error_payload
 
 
 @pytest.mark.parametrize(
@@ -28,22 +26,6 @@ def test_safe_path_segment_rejects_traversal_and_control_input(value):
 )  # fmt: skip
 def test_safe_path_segment_encodes_one_segment(value, encoded):
     assert safe_path_segment(value) == encoded
-
-
-async def test_server_rejects_decoded_traversal_ids():
-    app = rest.create_app(create_fake_shop())
-    async with httpx2.AsyncClient(
-        transport=httpx2.ASGITransport(app=app), base_url="https://shop.example"
-    ) as http:
-        for raw in (
-            "/ucp/orders/%2E%2E",
-            "/ucp/orders/a%2Fb",
-            "/ucp/orders/a%5Cb",
-            "/ucp/orders/%00",
-        ):
-            resp = await http.get(raw)
-            assert resp.status_code == 400, raw
-            assert resp.json()["messages"][0]["code"] == "invalid_request"
 
 
 def test_redact_strips_tokens_keys_and_credential_values():
@@ -74,15 +56,9 @@ def test_error_severity_defaults_and_wire_shape():
     with pytest.raises(ValueError, match="Unknown UCP severity"):
         UCPError("x", severity="fatal")  # ty: ignore[invalid-argument-type]
     leaked = "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJlLWJ5dGVz"
-    message = ucp_error_payload(
-        UCPError(f"Invalid mandate {leaked}", code=429, reason="rate_limited")
-    )["messages"][0]
-    assert message == {
-        "type": "error",
-        "code": "rate_limited",
-        "content": "Invalid mandate [redacted]",
-        "severity": "recoverable",
-    }
+    error = UCPError(f"Invalid mandate {leaked}", code=429, reason="rate_limited")
+    assert error.public_message == "Invalid mandate [redacted]"
+    assert error.severity == "recoverable"
 
 
 async def test_client_keeps_the_merchant_severity():
@@ -120,28 +96,3 @@ async def _status(app, *, client: str, headers: dict[str, str], scheme: str = "h
     }  # fmt: skip
     await app(scope, receive, send)
     return sent[0]["status"]
-
-
-async def test_forwarded_host_is_honored_only_from_trusted_proxies():
-    """Checks, in order:
-
-    - Same headers from anyone else are ignored, so the internal Host is refused.
-    - A trusted proxy cannot redirect the app to another origin, nor send a hop chain.
-    - Direct, untrusted requests to the public authority keep working; port 443 is the default.
-    """
-    app = rest.create_app(
-        create_fake_shop(),
-        public_base_url="https://shop.example",
-        trusted_proxies=["10.0.0.0/8", "::1"],
-    )
-    behind = {"host": "app:8000", "x-forwarded-host": "shop.example", "x-forwarded-proto": "https"}
-    assert await _status(app, client="10.1.2.3", headers=behind) == 200
-    assert await _status(app, client="::1", headers=behind) == 200
-    assert await _status(app, client="203.0.113.9", headers=behind) == 400
-    assert await _status(app, client="not-an-ip", headers=behind) == 400
-    assert await _status(app, client="10.1.2.3", headers={**behind, "x-forwarded-host": "evil.example"}) == 400  # fmt: skip
-    assert await _status(app, client="10.1.2.3", headers={**behind, "x-forwarded-host": "a, shop.example"}) == 400  # fmt: skip
-    assert await _status(app, client="10.1.2.3", headers={**behind, "x-forwarded-proto": "gopher"}) == 400  # fmt: skip
-    assert await _status(app, client="203.0.113.9", headers={"host": "shop.example:443"}, scheme="https") == 200  # fmt: skip
-    with pytest.raises(ValueError, match="trusted_proxies"):
-        rest.create_app(create_fake_shop(), trusted_proxies=["proxy.internal"])
