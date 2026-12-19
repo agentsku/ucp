@@ -13,9 +13,33 @@ def json_compact(value: Any) -> bytes:
     )
 
 
+MAX_DEPTH = 64
+"""The deepest nesting `json_strict` accepts. UCP documents nest a handful of levels; the bound is
+explicit so rejection doesn't depend on the interpreter's stack size."""
+
+
+def _depth(value: Any) -> int:
+    """How deeply `value` nests arrays and objects, measured without recursion."""
+    deepest = 0
+    pending: list[tuple[Any, int]] = [(value, 1)]
+    while pending:
+        node, level = pending.pop()
+        if isinstance(node, dict):
+            children: Any = node.values()
+        elif isinstance(node, list):
+            children = node
+        else:
+            continue
+        deepest = max(deepest, level)
+        if deepest > MAX_DEPTH:
+            break
+        pending.extend((child, level + 1) for child in children)
+    return deepest
+
+
 def json_strict(raw: bytes) -> Any:
-    """Parse JSON, rejecting ambiguous documents: duplicate keys, NaN or Infinity, and excessive
-    nesting. Raises ValueError."""
+    """Parse JSON, rejecting ambiguous documents: duplicate keys, NaN or Infinity, and nesting
+    deeper than `MAX_DEPTH`. Raises ValueError."""
 
     def unique(items: list[tuple[str, Any]]) -> dict[str, Any]:
         doc = dict(items)
@@ -25,7 +49,9 @@ def json_strict(raw: bytes) -> Any:
 
     try:
         parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
-        json_compact(parsed)
-        return parsed
     except RecursionError as exc:
         raise ValueError("JSON nesting too deep") from exc
+    if _depth(parsed) > MAX_DEPTH:
+        raise ValueError("JSON nesting too deep")
+    json_compact(parsed)
+    return parsed

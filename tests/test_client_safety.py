@@ -350,4 +350,8 @@ def test_wire_json_is_strict() -> None:
     with pytest.raises(ValueError, match="Duplicate"):
         json_strict(b'{"a": 1, "a": 2}')
     with pytest.raises(ValueError, match="too deep"):
+        json_strict(b"[" * 65 + b"]" * 65)
+    with pytest.raises(ValueError, match="too deep"):
         json_strict(b"[" * 100_000 + b"]" * 100_000)
+    assert json_strict(b"[" * 64 + b"]" * 64) is not None
+    assert json_strict(b'{"a": [{"b": 1}], "c": "d"}') == {"a": [{"b": 1}], "c": "d"}
