@@ -1,6 +1,6 @@
 [project]
 name = "agentsku-ucp"
-version = "0.1.4"
+version = "0.2.0"
 description = "Python client & server runtime for the Universal Commerce Protocol (UCP 2026-08-25) — MCP & REST transports, RFC 9421 signatures, SSRF-safe discovery, and a pluggable extension registry."
 readme = "README.md"
 license = "MIT"

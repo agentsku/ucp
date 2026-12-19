@@ -39,11 +39,11 @@ async def test_timeout_stays_pending_then_reconciles_to_completed() -> None:
         await shop.handle_operation(
             "update_checkout", {"id": created["id"], "checkout": {"buyer": {}}}, CTX
         )
-    assert isinstance(shop.payment, FakePaymentPort)
-    attempts = dict(shop.payment._records)
+    assert isinstance(shop.ports.payment, FakePaymentPort)
+    attempts = dict(shop.ports.payment._records)
     completed = await _complete(shop, created["id"])
     assert completed["status"] == "completed" and completed["order"]["id"]
-    assert shop.payment._records == attempts
+    assert shop.ports.payment._records == attempts
     assert await shop.reconcile_checkout(created["id"]) == completed
 
 
@@ -54,17 +54,17 @@ async def test_pending_provider_and_reconcile_outcomes() -> None:
     assert (await _complete(shop, created["id"]))["status"] == "complete_in_progress"
     assert (await shop.reconcile_checkout(created["id"]))["status"] == "complete_in_progress"
 
-    assert isinstance(shop.payment, FakePaymentPort) and shop.checkout is not None
-    record = await shop.checkout.load(created["id"], CTX)
-    shop.payment._records[record.payment_key or ""] = {"status": "declined"}
+    assert isinstance(shop.ports.payment, FakePaymentPort) and shop.ports.checkout is not None
+    record = await shop.ports.checkout.load(created["id"], CTX)
+    shop.ports.payment._records[record.payment_key or ""] = {"status": "declined"}
     reoffered = await shop.reconcile_checkout(created["id"])
     assert reoffered["status"] == "ready_for_complete"
     assert reoffered["version"] > record.snapshot["version"]
-    assert (await shop.checkout.load(created["id"], CTX)).payment_key is None
+    assert (await shop.ports.checkout.load(created["id"], CTX)).payment_key is None
 
     other = await _create(shop)
     await _complete(shop, other["id"])
-    shop.payment = None
+    shop.ports.payment = None
     with pytest.raises(UCPError, match="Missing payment reference or provider"):
         await shop.reconcile_checkout(other["id"])
 
@@ -98,12 +98,12 @@ async def test_a_declined_checkout_that_cannot_be_repriced_stays_incomplete() ->
 
     shop = create_fake_shop(payment=SoldOut())
     created = await _create(shop)
-    assert shop.checkout is not None
+    assert shop.ports.checkout is not None
 
     async def gone(data, ctx, previous=None):
         raise UCPError("Item is out of stock", code=409, reason="out_of_stock")
 
-    shop.checkout.price = gone  # ty: ignore[invalid-assignment]
+    shop.ports.checkout.price = gone  # ty: ignore[invalid-assignment]
     with pytest.raises(UCPError):
         await _complete(shop, created["id"])
     current = await shop.handle_operation("get_checkout", {"id": created["id"]}, CTX)
@@ -161,7 +161,7 @@ async def test_invalid_operations_are_rejected() -> None:
 async def test_adapter_identity_and_id_invariants(monkeypatch: pytest.MonkeyPatch) -> None:
     shop = create_fake_shop()
     created = await _create(shop)
-    port = shop.checkout
+    port = shop.ports.checkout
     assert port is not None
     original_price = port.price
 

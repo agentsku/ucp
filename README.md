@@ -128,13 +128,13 @@ async with UCPClient(
     extensions=[...],  # ClientExtensions from extension packages
 ) as client:
     shop = await client.connect("https://shop.example")
-    catalog = await shop.search_catalog(query="sneakers")
+    catalog = await shop.catalog.search(query="sneakers")
     sku = catalog.data[0].variants[0].sku_id
 
-    checkout = await shop.create_checkout(line_items=[{"item": {"id": sku}, "quantity": 1}])
+    checkout = await shop.checkouts.create(line_items=[{"item": {"id": sku}, "quantity": 1}])
     # One call: refreshes the checkout, requires ready_for_complete, and completes it with a
     # deterministic idempotency key (a retry of the same offer can never charge twice).
-    completed = await shop.pay(
+    completed = await shop.checkouts.pay(
         checkout.data,
         payment={
             "instruments": [

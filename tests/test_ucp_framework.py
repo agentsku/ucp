@@ -158,38 +158,38 @@ async def test_negotiate_search_lookup_and_checkout_over_mcp() -> None:
         await client.profile("shop.example")
         await client.profile("shop.example", force_refresh=True)
 
-        res = await (await client.connect("shop.example")).search_catalog("runner")
+        res = await (await client.connect("shop.example")).catalog.search("runner")
         assert len(res.data) == 1
         assert res.data[0].variants[0].price.amount_minor == 7950
         assert res.messages[0].message == "Live inventory"
 
-        looked_up = await (await client.connect("shop.example")).get_product("item-1")
+        looked_up = await (await client.connect("shop.example")).catalog.product("item-1")
         assert looked_up.data is not None
         assert looked_up.data.item_id == "item-1"
 
-        created = await (await client.connect("shop.example")).create_checkout(
+        created = await (await client.connect("shop.example")).checkouts.create(
             line_items=[{"sku_id": "sku-42", "quantity": 1}],
             buyer={"email": "a@example.com"},
         )
         assert created.data.id == "chk-1"
-        await (await client.connect("shop.example")).create_checkout(
+        await (await client.connect("shop.example")).checkouts.create(
             line_items=[{"sku_id": "sku-42", "quantity": 1}]
         )
 
-        fetched = await (await client.connect("shop.example")).get_checkout("chk-1")
+        fetched = await (await client.connect("shop.example")).checkouts.get("chk-1")
         assert fetched.data.status == "ready_for_complete"
 
-        completed = await (await client.connect("shop.example")).complete_checkout(
+        completed = await (await client.connect("shop.example")).checkouts.complete(
             "chk-1",
             payment=fake_payment("tok"),
             extension_fields={"discounts": {"codes": ["WELCOME"]}},
         )
         assert completed.data.status == "completed"
-        await (await client.connect("shop.example")).complete_checkout(
+        await (await client.connect("shop.example")).checkouts.complete(
             "chk-1", payment=fake_payment("tok")
         )
 
-        canceled = await (await client.connect("shop.example")).cancel_checkout("chk-1")
+        canceled = await (await client.connect("shop.example")).checkouts.cancel("chk-1")
         assert canceled.data.status == "canceled"
 
     search_args = arguments["search_catalog"][0]
@@ -280,7 +280,7 @@ async def test_update_checkout_over_rest_respects_unset_sentinel() -> None:
         client = UCPClient(
             agent_profile_url=agent.profile_url, policy=policy, agent=agent, http=http
         )
-        search = await (await client.connect("shop.example")).search_catalog("shoe")
+        search = await (await client.connect("shop.example")).catalog.search("shoe")
         assert len(search.data) == 1
         assert search.page == Page(cursor="c2", has_next_page=True, total_count=41)
         assert search.policies == (
@@ -291,7 +291,7 @@ async def test_update_checkout_over_rest_respects_unset_sentinel() -> None:
             ),
         )
 
-        res = await (await client.connect("shop.example")).update_checkout(
+        res = await (await client.connect("shop.example")).checkouts.update(
             "chk-1",
             line_items=[{"sku_id": "s1", "quantity": 1}],
             buyer={"email": "buyer@example.com"},
@@ -299,10 +299,10 @@ async def test_update_checkout_over_rest_respects_unset_sentinel() -> None:
         )
         assert res.data.status == "ready_for_complete"
 
-        await (await client.connect("shop.example")).update_checkout(
+        await (await client.connect("shop.example")).checkouts.update(
             "chk-1", buyer={"email": "only@example.com"}
         )
-        await (await client.connect("shop.example")).update_checkout("chk-1")
+        await (await client.connect("shop.example")).checkouts.update("chk-1")
 
     assert seen_payloads[0] == {
         "line_items": [{"sku_id": "s1", "quantity": 1}],
@@ -339,7 +339,7 @@ async def test_client_discovery_failure_and_missing_transport() -> None:
             transports={},
         )
         with pytest.raises(UCPError, match="No transport implementation"):
-            await (await client.connect("shop.example")).search_catalog("shoe")
+            await (await client.connect("shop.example")).catalog.search("shoe")
 
     async with UCPClient(
         agent_profile_url=agent.profile_url, policy=policy, agent=agent

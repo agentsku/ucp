@@ -46,7 +46,14 @@ from ucp.protocol.signatures import (
     verify_request,
 )
 from ucp.protocol.versions import DEFAULT_UCP_VERSION
-from ucp.server.ports import AuditEntry, AuditStore, IdempotencyStore, ProfileFetcher, RateLimiter
+from ucp.server.ports import (
+    AuditEntry,
+    AuditStore,
+    IdempotencyRecord,
+    IdempotencyStore,
+    ProfileFetcher,
+    RateLimiter,
+)
 
 if TYPE_CHECKING:
     from ucp.server.shop import Shop
@@ -423,69 +430,106 @@ def idempotency(
 ) -> Middleware:
     """Reserve `(tenant, caller, operation, key)`, replay completed responses, and release the
     lease on failure so the client can retry."""
+    return _Idempotency(store, clock=clock, ttl_seconds=ttl_seconds, key_required=key_required)
 
-    async def middleware(call: Call, nxt: Handler) -> PipelineResponse:
+
+class _Idempotency:
+    """The idempotency middleware, one step per method."""
+
+    def __init__(
+        self, store: IdempotencyStore, *, clock: Clock, ttl_seconds: float, key_required: bool
+    ) -> None:
+        self._store = store
+        self._clock = clock
+        self._ttl = ttl_seconds
+        self._key_required = key_required
+
+    async def __call__(self, call: Call, nxt: Handler) -> PipelineResponse:
+        """Run `call` at most once per idempotency key."""
         req = call.request
-        if req.operation not in IDEMPOTENT_OPERATIONS:
+        if not self._applies(req.operation, req.idempotency_key):
             return await nxt(call)
-        if not req.idempotency_key:
-            if key_required:
-                raise UCPError(
-                    f"Operation {req.operation!r} requires an Idempotency-Key",
-                    code=400,
-                    reason="idempotency_key_required",
-                )
-            return await nxt(call)
+        key = req.idempotency_key or ""
         scope = jcs([call.ctx.tenant_id, call.caller]).decode()
-        key = req.idempotency_key
         lease = new_trace_id()
         body_hash = sha256_bytes(jcs({k: v for k, v in req.payload.items() if k != "meta"}))
+        existing = await self._reserve(scope, req.operation, key, body_hash, lease)
+        if existing is not None:
+            return _replay(existing, body_hash, call.trace_id)
         try:
-            existing = await store.reserve(
+            response = await nxt(call)
+        except BaseException:
+            await self._store.release(caller=scope, operation=req.operation, key=key, lease=lease)
+            raise
+        await self._complete(scope, req.operation, key, response, lease)
+        return response
+
+    def _applies(self, operation: str, key: str | None) -> bool:
+        """Whether the request is deduplicated; a state-changing call without a key is refused
+        when keys are required."""
+        if operation not in IDEMPOTENT_OPERATIONS:
+            return False
+        if key:
+            return True
+        if self._key_required:
+            raise UCPError(
+                f"Operation {operation!r} requires an Idempotency-Key",
+                code=400,
+                reason="idempotency_key_required",
+            )
+        return False
+
+    async def _reserve(
+        self, scope: str, operation: str, key: str, body_hash: bytes, lease: str
+    ) -> IdempotencyRecord | None:
+        """Reserve the key under `lease`, or the record an earlier request holds; storage
+        failures fail closed (503)."""
+        try:
+            return await self._store.reserve(
                 caller=scope,
-                operation=req.operation,
+                operation=operation,
                 key=key,
                 body_hash=body_hash,
                 lease=lease,
-                expires_at=clock.utc_now().timestamp() + ttl_seconds,
+                expires_at=self._clock.utc_now().timestamp() + self._ttl,
             )
         except StoreUnavailableError:
             raise
         except Exception as exc:
             raise StoreUnavailableError("Idempotency storage failed") from exc
-        if existing is not None:
-            if existing.body_hash != body_hash:
-                raise ConflictError(
-                    "Idempotency-Key reused with a different request body",
-                    reason="idempotency_conflict",
-                )
-            if existing.state == "done" and existing.response is not None:
-                return PipelineResponse(
-                    status_code=200,
-                    body=existing.response,
-                    headers={"X-Trace-Id": call.trace_id, "X-Idempotency-Replayed": "true"},
-                    replayed=True,
-                )
-            raise ConflictError(
-                "A request with this Idempotency-Key is still in progress",
-                reason="idempotency_in_progress",
-            )
+
+    async def _complete(
+        self, scope: str, operation: str, key: str, response: PipelineResponse, lease: str
+    ) -> None:
+        """Record the response for replays; storage failures fail closed (503)."""
         try:
-            response = await nxt(call)
-        except BaseException:
-            await store.release(caller=scope, operation=req.operation, key=key, lease=lease)
-            raise
-        try:
-            await store.complete(
-                caller=scope, operation=req.operation, key=key, response=response.body, lease=lease
+            await self._store.complete(
+                caller=scope, operation=operation, key=key, response=response.body, lease=lease
             )
         except StoreUnavailableError:
             raise
         except Exception as exc:
             raise StoreUnavailableError("Idempotency completion failed") from exc
-        return response
 
-    return middleware
+
+def _replay(existing: IdempotencyRecord, body_hash: bytes, trace_id: str) -> PipelineResponse:
+    """The stored response of a completed earlier request with the same body; a different body
+    or a request still in progress is a 409."""
+    if existing.body_hash != body_hash:
+        raise ConflictError(
+            "Idempotency-Key reused with a different request body", reason="idempotency_conflict"
+        )
+    if existing.state == "done" and existing.response is not None:
+        return PipelineResponse(
+            status_code=200,
+            body=existing.response,
+            headers={"X-Trace-Id": trace_id, "X-Idempotency-Replayed": "true"},
+            replayed=True,
+        )
+    raise ConflictError(
+        "A request with this Idempotency-Key is still in progress",
+        reason="idempotency_in_progress",
+    )
 
 
 def dispatch(shop: Shop) -> Handler:

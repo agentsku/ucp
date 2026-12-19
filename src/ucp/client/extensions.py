@@ -6,7 +6,7 @@ payment extension checking the merchant's signature on an offer). Raising
 `UCPError(reason="key_not_found")` makes the client refresh `/.well-known/ucp` once and retry.
 
 A `PaymentExtension` additionally builds the completion of checkouts it recognizes, which is
-what makes `MerchantSession.pay()` a single call (a mandate-based extension signs there).
+what makes `checkouts.pay()` a single call (a mandate-based extension signs there).
 """
 
 from __future__ import annotations
@@ -54,7 +54,7 @@ class PaymentPlan:
 
 @runtime_checkable
 class PaymentExtension(ClientExtension, Protocol):
-    """A `ClientExtension` that prepares checkout completions for `MerchantSession.pay()`."""
+    """A `ClientExtension` that prepares checkout completions for `checkouts.pay()`."""
 
     async def prepare_payment(
         self, session: MerchantSession, checkout: Checkout, options: Mapping[str, Any]

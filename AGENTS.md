@@ -10,6 +10,8 @@ Payment and other checkout extensions live in separate packages, which depend on
 - Maintain zero application coupling: no hardcoded store logic, currencies, or storefront rules.
 - `MerchantApp` (`server/app.py`) is the merchant entry point: an ASGI 3.0 callable whose REST (`transports/rest.py`) and MCP (`transports/mcp.py`) routes feed the same `RequestPipeline` middleware chain (`server/middleware.py`) and `Shop` facade. Add a security gate as a new middleware, not as a branch in an existing one.
 - Operation → capability → port mapping lives only in `protocol/operations.py` (`OPERATION_CAPABILITIES`, `OPERATION_PORTS`); `READ_ONLY_OPERATIONS` (Location, Ask) run with `ctx.read_only=True` and must never change state.
+- `MerchantServer` (`server/shop.py`) is a thin facade: one shared `ShopPorts` (`server/shop_ports.py`, reached as `shop.ports`), `ProfilePublisher` (`server/profile.py`: capabilities, `/.well-known/ucp`, response envelopes), `CheckoutRecords` and `CheckoutFlow` (`server/checkout_flow.py`: offers, transitions, payment, orders) and one handler per non-checkout operation (`server/routes.py`). Add behaviour to the part that owns it, not to the facade.
+- `MerchantSession` (`client/ucp_client.py`) keeps negotiation and `run`; each capability has its own small client in `client/capabilities.py` (`session.catalog`, `.carts`, `.checkouts`, `.orders`, `.locations`, `.business`), depending only on the `OperationRunner` protocol.
 - In-memory stores are test doubles in `ucp.testing`; production code never defaults to them. Missing persistence fails closed (`503`).
 
 ## 2. Extension Registry (Open/Closed)

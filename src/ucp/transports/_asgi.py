@@ -313,6 +313,137 @@ def _prepare_http_scope(
     return prepared, method, path
 
 
+class _NoRoute(Exception):
+    """No route serves the request: 405 with the allowed methods, or 404 when none match."""
+
+    def __init__(self, allowed: frozenset[str]) -> None:
+        super().__init__("no route")
+        self.allowed = allowed
+
+
+@dataclass(frozen=True, slots=True)
+class _Router:
+    """Routes in order; the first whose path and method match serves the request."""
+
+    routes: tuple[_Route, ...]
+
+    def match(self, method: str, path: str) -> tuple[_Route, dict[str, str]]:
+        """The route serving `method` on `path` and its path parameters, else `_NoRoute`."""
+        segments = tuple(path.split("/"))
+        allowed: set[str] = set()
+        for route in self.routes:
+            params = route.match_path(segments)
+            if params is None:
+                continue
+            if method in route.methods:
+                return route, params
+            allowed |= route.methods
+        raise _NoRoute(frozenset(allowed))
+
+
+def _profile_route(pipe: RequestPipeline, endpoints: dict[str, str]) -> _Route:
+    """`/.well-known/ucp`: the live profile, naming the endpoints the app serves."""
+
+    async def profile(scope: Scope, _receive: Receive, send: Send) -> None:
+        doc = await pipe.shop.profile_document(**endpoints)
+        await send_json_response(
+            send,
+            doc,
+            headers={"cache-control": "public, max-age=300"},
+            head_only=scope.get("method") == "HEAD",
+        )
+
+    return _Route(("", ".well-known", "ucp"), frozenset({"GET", "HEAD"}), "profile", profile)
+
+
+def _mcp_route(pipe: RequestPipeline, base: str, path: str) -> _Route:
+    """The stateless MCP endpoint at `path`."""
+    from ucp.transports.mcp import MCPBinding
+
+    return _Route(tuple(path.split("/")), frozenset({"POST"}), "mcp", MCPBinding(pipe, base))
+
+
+def _rest_routes(pipe: RequestPipeline, prefix: str) -> list[_Route]:
+    """One route per REST operation under `prefix`."""
+
+    async def rest(scope: Scope, receive: Receive, send: Send) -> None:
+        await _handle_rest_invoke(pipe, scope, receive, send)
+
+    return [
+        _Route(
+            tuple((prefix + template).split("/")),
+            frozenset({"GET", "HEAD"} if method == "GET" else {method}),
+            name,
+            rest,
+        )
+        for name, (method, template, _) in ROUTES.items()
+    ]
+
+
+class _UCPApp:
+    """The ASGI app: checks each HTTP request's authority and size, routes it, and turns any
+    failure into a UCP error response."""
+
+    def __init__(
+        self,
+        router: _Router,
+        *,
+        authority: str,
+        scheme: str,
+        limit: int,
+        proxies: Any,
+    ) -> None:
+        self._router = router
+        self._authority = authority
+        self._scheme = scheme
+        self._limit = limit
+        self._proxies = proxies
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Serve lifespan and HTTP; close websockets."""
+        scope_type = scope.get("type")
+        if scope_type == "lifespan":
+            await _handle_lifespan(receive, send)
+        elif scope_type == "websocket":
+            await send({"type": "websocket.close", "code": 1000})
+        elif scope_type == "http":
+            await self._http(scope, receive, send)
+
+    async def _http(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Route one HTTP request; errors become UCP error bodies (500 never leaks details)."""
+        head_only = str(scope.get("method", "")).upper() == "HEAD"
+        try:
+            prepared, method, path = _prepare_http_scope(
+                scope,
+                authority=self._authority,
+                default_scheme=self._scheme,
+                limit=self._limit,
+                trusted_proxies=self._proxies,
+            )
+            route, params = self._router.match(method, path)
+            prepared["ucp.route_name"] = route.name
+            prepared["ucp.path_params"] = params
+            await route.handler(prepared, receive, send)
+        except _NoRoute as missing:
+            if missing.allowed:
+                await send_ucp_error(
+                    send,
+                    UCPError("Method not allowed", code=405),
+                    headers={"allow": ", ".join(sorted(missing.allowed))},
+                    head_only=head_only,
+                )
+            else:
+                await send_ucp_error(send, UCPError("Not found", code=404), head_only=head_only)
+        except UCPError as exc:
+            await send_ucp_error(send, exc, head_only=head_only)
+        except ValueError:
+            await send_ucp_error(send, UCPError("Invalid request", code=400), head_only=head_only)
+        except Exception:
+            await send_ucp_error(
+                send, UCPError("Internal server error", code=500), head_only=head_only
+            )
+
+
 def create_ucp_asgi_app(
     pipe: RequestPipeline,
     *,
@@ -327,113 +458,22 @@ def create_ucp_asgi_app(
     `Host`, list the proxy's addresses in `trusted_proxies`: only connections from them may
     supply `X-Forwarded-Host` / `X-Forwarded-Proto` (SEC-04). The headers are ignored otherwise.
     """
-    from ucp.transports.mcp import MCPBinding
-
     base = public_base_url.rstrip("/")
-    parsed_base = urlsplit(base)
-    scheme = (parsed_base.scheme or "https").lower()
-    authority = normalize_authority(base, default_scheme=scheme)
+    scheme = (urlsplit(base).scheme or "https").lower()
     endpoints: dict[str, str] = {}
-    limit = pipe.config.max_body_bytes
-    proxies = parse_trusted_proxies(trusted_proxies)
-
-    async def profile_handler(scope: Scope, _receive: Receive, send: Send) -> None:
-        doc = await pipe.shop.profile_document(**endpoints)
-        await send_json_response(
-            send,
-            doc,
-            headers={"cache-control": "public, max-age=300"},
-            head_only=scope.get("method") == "HEAD",
-        )
-
-    async def rest_handler(scope: Scope, receive: Receive, send: Send) -> None:
-        await _handle_rest_invoke(pipe, scope, receive, send)
-
-    routes: list[_Route] = [
-        _Route(
-            segments=tuple(["", ".well-known", "ucp"]),
-            methods=frozenset({"GET", "HEAD"}),
-            name="profile",
-            handler=profile_handler,
-        )
-    ]
+    routes = [_profile_route(pipe, endpoints)]
     if mcp_path is not None:
         path = "/" + mcp_path.strip("/")
         endpoints["mcp_endpoint"] = base + path
-        routes.append(
-            _Route(
-                segments=tuple(path.split("/")),
-                methods=frozenset({"POST"}),
-                name="mcp",
-                handler=MCPBinding(pipe, base),
-            )
-        )
+        routes.append(_mcp_route(pipe, base, path))
     if rest_prefix is not None:
         prefix = ("/" + rest_prefix.strip("/")).rstrip("/")
         endpoints["rest_endpoint"] = base + prefix
-        for name, (method, template, _) in ROUTES.items():
-            methods = frozenset({"GET", "HEAD"} if method == "GET" else {method})
-            routes.append(
-                _Route(
-                    segments=tuple((prefix + template).split("/")),
-                    methods=methods,
-                    name=name,
-                    handler=rest_handler,
-                )
-            )
-
-    async def app(scope: Scope, receive: Receive, send: Send) -> None:
-        scope_type = scope.get("type")
-        if scope_type == "lifespan":
-            await _handle_lifespan(receive, send)
-            return
-        if scope_type == "websocket":
-            await send({"type": "websocket.close", "code": 1000})
-            return
-        if scope_type != "http":
-            return
-
-        head_only = str(scope.get("method", "")).upper() == "HEAD"
-        try:
-            prepared, method, path = _prepare_http_scope(
-                scope,
-                authority=authority,
-                default_scheme=scheme,
-                limit=limit,
-                trusted_proxies=proxies,
-            )
-            segments = tuple(path.split("/"))
-            allowed_for_path: set[str] = set()
-            matched_route: _Route | None = None
-            matched_params: dict[str, str] = {}
-            for route in routes:
-                params = route.match_path(segments)
-                if params is not None:
-                    allowed_for_path |= route.methods
-                    if method in route.methods and matched_route is None:
-                        matched_route = route
-                        matched_params = params
-            if matched_route is None:
-                if allowed_for_path:
-                    await send_ucp_error(
-                        send,
-                        UCPError("Method not allowed", code=405),
-                        headers={"allow": ", ".join(sorted(allowed_for_path))},
-                        head_only=head_only,
-                    )
-                else:
-                    await send_ucp_error(send, UCPError("Not found", code=404), head_only=head_only)
-                return
-            prepared["ucp.route_name"] = matched_route.name
-            prepared["ucp.path_params"] = matched_params
-            await matched_route.handler(prepared, receive, send)
-        except UCPError as exc:
-            await send_ucp_error(send, exc, head_only=head_only)
-        except ValueError:
-            await send_ucp_error(send, UCPError("Invalid request", code=400), head_only=head_only)
-        except Exception:
-            await send_ucp_error(
-                send, UCPError("Internal server error", code=500), head_only=head_only
-            )
-
-    return app
+        routes += _rest_routes(pipe, prefix)
+    return _UCPApp(
+        _Router(tuple(routes)),
+        authority=normalize_authority(base, default_scheme=scheme),
+        scheme=scheme,
+        limit=pipe.config.max_body_bytes,
+        proxies=parse_trusted_proxies(trusted_proxies),
+    )

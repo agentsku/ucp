@@ -268,7 +268,7 @@ async def test_ucp_client_discovered_shop_and_profile_fetcher_edges() -> None:
     assert token.count(".") == 2
 
     shop = create_fake_shop()
-    shop.order = FakeOrderPort(
+    shop.ports.order = FakeOrderPort(
         owner=RequestContext(caller_profile_url="https://agent.example/.well-known/ucp"),
         orders={
             "ord-1": {
@@ -308,28 +308,28 @@ async def test_ucp_client_discovered_shop_and_profile_fetcher_edges() -> None:
     ):
         discovered = await client.discover("https://shop.example")
         assert discovered.supports("dev.ucp.common.payment.ap2_mandate") is False
-        await discovered.search_catalog(
+        await discovered.catalog.search(
             "sneakers", context={"locale": "en"}, filters={"brand": "Scoutelle"}, cursor="c1"
         )
-        await discovered.get_product(
+        await discovered.catalog.product(
             "prod-sneakers",
             selected=[{"name": "Size", "value": "42"}],
             preferences=["fit"],
             context={"locale": "en"},
         )
-        await discovered.lookup_catalog_items(
+        await discovered.catalog.lookup(
             ["prod-sneakers"], context={"locale": "en"}, filters={"in_stock": True}
         )
-        chk = await discovered.create_checkout(
+        chk = await discovered.checkouts.create(
             line_items=[{"item": {"id": "sku-sneakers-42"}, "quantity": 1}]
         )
-        await discovered.get_checkout(chk.data.id)
-        await discovered.update_checkout(
+        await discovered.checkouts.get(chk.data.id)
+        await discovered.checkouts.update(
             chk.data.id, line_items=[{"item": {"id": "sku-sneakers-42"}, "quantity": 2}]
         )
-        canceled = await discovered.cancel_checkout(chk.data.id)
+        canceled = await discovered.checkouts.cancel(chk.data.id)
         assert canceled.data.status == "canceled"
-        order = await discovered.get_order("ord-1")
+        order = await discovered.orders.get("ord-1")
         assert order.data.id == "ord-1"
 
 

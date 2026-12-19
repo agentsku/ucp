@@ -151,10 +151,10 @@ async def test_merchant_server_asgi_app_and_merchant_session() -> None:
         checkout=FakeCheckoutPort(catalog),
         signer=key,
     )
-    assert server.signer is key
+    assert server.ports.keys is key
     rotated = LocalSigner.generate(kid="ms-2")
-    server.signer = rotated
-    assert server.signer is rotated
+    server.ports.keys = rotated
+    assert server.ports.keys is rotated
 
     app = server.asgi_app(
         public_base_url="https://shop.example",

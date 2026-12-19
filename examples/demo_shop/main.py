@@ -48,19 +48,21 @@ async def main() -> None:
         print(f"Discovered {discovered.host} (UCP {discovered.profile.version})")
 
         if discovered.supports("dev.ucp.shopping.catalog"):
-            catalog = await discovered.search_catalog(query="sneakers")
+            catalog = await discovered.catalog.search(query="sneakers")
             for item in catalog.data:
                 print(
                     f"- {item.title}: {item.variants[0].price.amount_minor} {item.variants[0].price.currency}"
                 )
 
             sku = catalog.data[0].variants[0].sku_id
-            checkout = await discovered.create_checkout(
+            checkout = await discovered.checkouts.create(
                 line_items=[{"item": {"id": sku}, "quantity": 1}]
             )
             print(f"Created checkout {checkout.data.id} ({checkout.data.status})")
 
-            completed = await discovered.pay(checkout.data, payment=fake_payment("demo-tok"))
+            completed = await discovered.checkouts.pay(
+                checkout.data, payment=fake_payment("demo-tok")
+            )
             print(f"Completed checkout {completed.data.id} ({completed.data.status})")
 
 

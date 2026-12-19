@@ -22,7 +22,7 @@ from ucp.protocol.operations import validate_patch
 from ucp.protocol.policy import AllowlistHostPolicy
 from ucp.protocol.versions import parse_checkout
 from ucp.server import PipelineConfig, RequestPipeline, Shop
-from ucp.server.shop import selected_instrument
+from ucp.server.checkout_flow import selected_instrument
 from ucp.testing import (
     FakeAgentIdentity,
     FakeCartPort,

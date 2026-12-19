@@ -113,17 +113,17 @@ async def test_pay_completes_with_a_deterministic_idempotency_key():
     agent = FakeAgentIdentity.create()
     payments = FakePaymentPort()
     async with _session(_merchant(agent, payment=payments), agent) as shop:
-        checkout = (await shop.create_checkout(line_items=LINE)).data
-        done = await shop.pay(checkout, payment=fake_payment())
+        checkout = (await shop.checkouts.create(line_items=LINE)).data
+        done = await shop.checkouts.pay(checkout, payment=fake_payment())
         assert done.data.status == "completed" and len(payments._records) == 1
         assert payment_idempotency_key(checkout) != payment_idempotency_key(
             checkout.model_copy(update={"version": (checkout.version or 0) + 1})
         )
         with pytest.raises(UCPError, match="needs `payment`"):
-            await shop.pay((await shop.create_checkout(line_items=LINE)).data.id)
-        fresh = (await shop.create_checkout(line_items=LINE)).data
+            await shop.checkouts.pay((await shop.checkouts.create(line_items=LINE)).data.id)
+        fresh = (await shop.checkouts.create(line_items=LINE)).data
         with pytest.raises(UCPError, match="needs `payment`"):
-            await shop.pay(fresh.id, payment=fake_payment(), unknown_option=1)
+            await shop.checkouts.pay(fresh.id, payment=fake_payment(), unknown_option=1)
 
 
 async def test_payment_extensions_plan_and_learn_the_outcome():
@@ -134,12 +134,14 @@ async def test_payment_extensions_plan_and_learn_the_outcome():
     async with _session(_merchant(agent), agent, extensions=[planner]) as shop:
         assert not shop.supports(planner.name)
         with pytest.raises(UCPError, match="needs `payment`"):
-            await shop.pay((await shop.create_checkout(line_items=LINE)).data)
+            await shop.checkouts.pay((await shop.checkouts.create(line_items=LINE)).data)
 
     async with _session(
         _merchant(agent), agent, extensions=[planner], negotiate=[planner.name]
     ) as shop:
-        done = await shop.pay((await shop.create_checkout(line_items=LINE)).data, label="t1")
+        done = await shop.checkouts.pay(
+            (await shop.checkouts.create(line_items=LINE)).data, label="t1"
+        )
         assert done.data.status == "completed"
     assert planner.settled == [("completed", None)]
 
@@ -151,12 +153,12 @@ async def test_payment_extensions_plan_and_learn_the_outcome():
         negotiate=[planner.name, other.name],
     ) as shop:
         with pytest.raises(UCPError, match="More than one payment extension"):
-            await shop.pay((await shop.create_checkout(line_items=LINE)).data)
+            await shop.checkouts.pay((await shop.checkouts.create(line_items=LINE)).data)
 
     declining = _merchant(agent, payment=FakePaymentPort(mode="fail"))
     async with _session(declining, agent, extensions=[planner], negotiate=[planner.name]) as shop:
         with pytest.raises(UCPError):
-            await shop.pay((await shop.create_checkout(line_items=LINE)).data)
+            await shop.checkouts.pay((await shop.checkouts.create(line_items=LINE)).data)
     assert planner.settled[-1] == (None, 402)
 
 
@@ -178,15 +180,15 @@ async def test_session_calls_location_and_ask():
     app = _merchant(agent, extra_caps=COMMON, location=Locations(), ask=Answers())
     async with _session(app, agent) as shop:
         with pytest.raises(UCPError, match="did not negotiate"):
-            await shop.ask("Open late?")
+            await shop.business.ask("Open late?")
     declared = AgentProfile(
         profile_url=agent.profile_url,
         supported_capabilities=DEFAULT_AGENT_CAPABILITIES | set(COMMON),
     )
     async with _session(app, agent, agent=declared) as shop:
-        assert (await shop.search_locations(query="downtown")).data["locations"][0]["id"] == "loc_1"
-        assert (await shop.lookup_locations(["loc_1"])).data["locations"]
-        assert (await shop.ask("Open late?")).data["answer"]["plain"] == "Until 9pm"
+        assert (await shop.locations.search(query="downtown")).data["locations"][0]["id"] == "loc_1"
+        assert (await shop.locations.lookup(["loc_1"])).data["locations"]
+        assert (await shop.business.ask("Open late?")).data["answer"]["plain"] == "Until 9pm"
 
 
 async def test_profile_fetches_have_a_per_host_budget_but_cache_hits_do_not():
